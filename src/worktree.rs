@@ -1259,6 +1259,7 @@ impl Worktree {
                     meta: BTreeMap::new(),
                 },
                 crate::repo::CommitOptions {
+                    exact_base: false,
                     relocs,
                     check,
                     uploads,
