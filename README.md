@@ -28,13 +28,14 @@ four binaries, `SHA256SUMS` and the GitHub release that `install.sh` downloads f
 ├─ HEAD                  {"branch": "main"}: the default branch
 ├─ refs/<branch>         {"commit": "<id>", "epoch": n}: the only mutable objects, moved by CAS
 ├─ reflog/<branch>/…     one record per rewrite: old → new tip and each old commit's successor
+├─ drafts/<branch>/<id>  a draft: unpublished changes to the branch, moved by CAS (see Drafts)
 ├─ commits/<blake3>      commit objects (JSON)
 ├─ pages/<blake3>        manifest pages: a prolly tree over sorted full paths
 ├─ packs/<blake3>.pack   small files, concatenated, read with range GETs
 └─ chunks/<blake3>       large files (≥1 MB) as FastCDC chunks, deduped globally
 ```
 
-Everything but `HEAD`, `refs/` and `reflog/` is immutable and named by the BLAKE3 hash of its
+Everything but `HEAD`, `refs/`, `reflog/` and `drafts/` is immutable and named by the BLAKE3 hash of its
 bytes, so any copy of it anywhere is valid forever.
 
 A **commit** is:
@@ -76,6 +77,31 @@ work/.pail/                a working copy's own state, next to (or instead of) t
 
 Everything in it is derived from immutable store objects and verified on read, so it never
 goes stale and any part can be deleted. Reading a store with `--store <url>` keeps nothing.
+
+### Drafts (library)
+
+A draft holds someone's unpublished changes to a branch in the store, so that any process
+can read and extend it, then publishes them as one commit (`pail::draft`, for apps that embed
+pail):
+
+```rust
+let d = Draft::new(&repo, "main", "workspace-42")?;
+d.edit(vec![draft::file("src/lib.rs", bytes)], vec!["old.rs".into()]).await?;
+let doc = d.load().await?.unwrap().0;          // base commit, change list, state
+d.read_file(&doc, "src/lib.rs").await?;        // the base with the draft's changes on top
+d.publish(fields).await?;                      // one commit, or a ConflictError
+d.rebase().await?;                             // after fixing a conflict: onto the head
+```
+
+Edits are compare-and-swap on the draft, so concurrent edits all land. Publishing seals the
+draft (edits are refused from then on), commits its change list onto its base only, and
+marks it published; a publish that dies part-way is finished by the next one, and each seal
+lands at most once. A conflict opens the draft again: fix the files, `rebase`, publish. An
+edit after a publish starts a new draft under the same id. gc keeps what an open or sealed
+draft names. The protocol is modelled and checked in `verify/drafts/` (see
+`verify/README.md`, which also lists what is not covered yet). Drafts are not yet in branch
+policy, so `pail serve` and the ArchDev gateway refuse draft writes: use them with direct
+store access for now.
 
 ## Configuration
 

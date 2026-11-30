@@ -161,6 +161,11 @@ pub struct CommitOptions<'a> {
     /// The files' objects ([`Repo::prepare_files`]), stored with the commit's own.
     pub uploads: Vec<Upload>,
     pub known_head: Option<KnownHead>,
+    /// Land only onto `base`: no replay onto a moved head and no combining. The ref's
+    /// compare-and-swap then makes the commit land at most once for this base, which a
+    /// caller that may commit the same change twice relies on (drafts, `verify/drafts/`).
+    /// A head that is not `base` fails with [`HeadMovedError`].
+    pub exact_base: bool,
 }
 
 /// A commit stored by `write_commit` (not yet on any branch).
@@ -257,6 +262,13 @@ pub struct MovedError {
     pub branch: String,
     pub expected: Hash,
     pub now: Hash,
+}
+
+/// Raised by a commit with [`CommitOptions::exact_base`] when the branch is not at its base.
+#[derive(Debug, thiserror::Error)]
+#[error("{branch} moved since the commit's base")]
+pub struct HeadMovedError {
+    pub branch: String,
 }
 
 /// Raised when a branch is not at the commit the caller meant to act on (`land --expect-tip`):
@@ -2058,6 +2070,7 @@ impl Repo {
             check,
             uploads,
             known_head,
+            exact_base,
         } = opts;
         // A publish check (a pre-publish hook) must see what is published, so it reads the
         // ref first rather than swapping blind from a remembered head.
@@ -2097,10 +2110,22 @@ impl Repo {
                 _ => self.read_ref_value(&req.branch).await?,
             };
             if head.is_none() && req.base.is_some() {
+                if exact_base {
+                    return Err(HeadMovedError {
+                        branch: req.branch.clone(),
+                    }
+                    .into());
+                }
                 bail!("branch {} does not exist", req.branch);
             }
             let parent = head.as_ref().map(|(r, _)| r.commit);
             if parent != req.base {
+                if exact_base {
+                    return Err(HeadMovedError {
+                        branch: req.branch.clone(),
+                    }
+                    .into());
+                }
                 // Someone else committed since our base. Replay only if paths are disjoint.
                 self.check_disjoint(&req.branch, base_root, parent, &req.delta)
                     .await?;
@@ -2141,7 +2166,9 @@ impl Repo {
                 .as_ref()
                 .map(|(r, _)| r.recent.as_slice())
                 .unwrap_or(&[]);
-            if !pending_intents(recent_now, listed).is_empty() {
+            // A commit onto its base only never combines: it swaps from the head it read
+            // (a pending intent lands later, on top).
+            if !exact_base && !pending_intents(recent_now, listed).is_empty() {
                 pages_written += written.pages;
                 if checked.is_none() {
                     if let Some(check) = check {
@@ -2221,6 +2248,13 @@ impl Repo {
                 }
             }
         }
+        if exact_base {
+            // Every direct attempt lost its swap: the head moved off the base.
+            return Err(HeadMovedError {
+                branch: req.branch.clone(),
+            }
+            .into());
+        }
         self.commit_combining(
             &req,
             &relocs,
@@ -2257,7 +2291,7 @@ impl Repo {
 
     /// Fail with a conflict if `delta` touches a path that changed between `base_root` and
     /// `parent`.
-    async fn check_disjoint(
+    pub async fn check_disjoint(
         &self,
         branch: &str,
         base_root: Hash,

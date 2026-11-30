@@ -5,6 +5,7 @@ pub mod blobs;
 pub mod clock;
 pub mod config;
 pub mod creds;
+pub mod draft;
 pub mod enc;
 pub mod event_setup;
 pub mod event_sources;

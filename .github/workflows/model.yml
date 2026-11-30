@@ -26,3 +26,5 @@ jobs:
       - run: npm run mutate:actions
       - run: npm run witness:events
       - run: npm run mutate:events
+      - run: npm run witness:drafts
+      - run: npm run mutate:drafts

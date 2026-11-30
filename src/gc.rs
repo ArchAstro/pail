@@ -1,5 +1,6 @@
 //! Garbage collection: take the exclusive lease (waiting for writers to finish; see
-//! `lease`), mark everything reachable from refs (and reflog entries), then delete
+//! `lease`), mark everything reachable from refs (and reflog entries) and what open or
+//! sealed drafts name (`draft`), then delete
 //! unreferenced immutable objects older than a grace period. The lease keeps commits from
 //! running meanwhile: one can reuse an old stored object without rewriting it, so no age
 //! tells gc that an in-flight commit needs it (`verify/gc.qnt`). The grace period spares
@@ -67,13 +68,43 @@ pub async fn gc_under(repo: &Repo, opts: &GcOptions, lease: &Lease) -> Result<Gc
     sweep(repo, opts, Some(lease)).await
 }
 
-/// Mark, then delete. Under a `lease`, each delete first checks it ([`Lease::check`]): a gc
-/// that stalled (a long pause, a slow listing) may have lost its lease without knowing it,
-/// if the others stopped seeing it, took shared ones and reused objects it had marked
-/// unreachable. Its marks are stale then, so it deletes nothing more
-/// (`verify/gc.qnt`, `staleGcRefusesToDeleteRun`).
-async fn sweep(repo: &Repo, opts: &GcOptions, lease: Option<&Lease>) -> Result<GcReport> {
-    let (grace_secs, dry_run) = (opts.grace_secs, opts.dry_run);
+/// What gc keeps: everything the refs, the reflog and the live drafts reach.
+#[derive(Debug, Default)]
+pub struct Live {
+    pub commits: HashSet<String>,
+    pub pages: HashSet<String>,
+    pub packs: HashSet<String>,
+    pub chunks: HashSet<String>,
+}
+
+impl Live {
+    fn of(&self, prefix: &str) -> &HashSet<String> {
+        match prefix {
+            "commits/" => &self.commits,
+            "pages/" => &self.pages,
+            "packs/" => &self.packs,
+            _ => &self.chunks,
+        }
+    }
+
+    fn add_loc(&mut self, loc: &Loc) {
+        match loc {
+            Loc::Pack { pack, .. } => {
+                self.packs.insert(pack.hex());
+            }
+            Loc::Chunks(cs) => self.chunks.extend(cs.iter().map(|c| c.hash.hex())),
+            Loc::Inline(_) | Loc::Unresolved => {}
+        }
+    }
+}
+
+/// The kinds of object gc sweeps, in the order it sweeps them.
+pub const SWEPT: [&str; 4] = ["commits/", "pages/", "packs/", "chunks/"];
+
+/// Mark: walk the refs and reflog records to every commit, page, pack and chunk they reach,
+/// and add the contents an open or sealed draft names (`verify/drafts/drafts.qnt`: a draft's
+/// uploads are named by no commit until it is published).
+pub async fn mark(repo: &Repo) -> Result<Live> {
     let mut roots: Vec<Hash> = repo
         .list_refs()
         .await?
@@ -109,7 +140,8 @@ async fn sweep(repo: &Repo, opts: &GcOptions, lease: Option<&Lease>) -> Result<G
         }
     }
 
-    let (mut pages, mut packs, mut chunks) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut live = Live::default();
+    let mut pages = HashSet::new();
     let mut stack = tree_roots;
     while let Some(h) = stack.pop() {
         if !pages.insert(h) {
@@ -119,53 +151,84 @@ async fn sweep(repo: &Repo, opts: &GcOptions, lease: Option<&Lease>) -> Result<G
             Page::Node { children, .. } => stack.extend(children.iter().map(|c| c.hash)),
             Page::Leaf(entries) => {
                 for e in entries {
-                    match &e.loc {
-                        Loc::Pack { pack, .. } => {
-                            packs.insert(pack.hex());
-                        }
-                        Loc::Chunks(cs) => chunks.extend(cs.iter().map(|c| c.hash.hex())),
-                        Loc::Inline(_) | Loc::Unresolved => {}
-                    }
+                    live.add_loc(&e.loc);
                 }
             }
         }
     }
-    let commit_hex: HashSet<String> = commits.iter().map(|h| h.hex()).collect();
-    let page_hex: HashSet<String> = pages.iter().map(|h| h.hex()).collect();
+    for e in crate::draft::live_entries(repo).await? {
+        live.add_loc(&e.loc);
+    }
+    live.commits = commits.iter().map(|h| h.hex()).collect();
+    live.pages = pages.iter().map(|h| h.hex()).collect();
+    Ok(live)
+}
 
-    let now = match opts.now {
+/// The objects under `prefix` (one of [`SWEPT`]) that `live` does not keep and that are
+/// older than the grace period at `now`.
+pub async fn doomed(
+    repo: &Repo,
+    prefix: &str,
+    live: &Live,
+    now: i64,
+    grace_secs: i64,
+    report: &mut GcReport,
+) -> Result<Vec<crate::store::ObjInfo>> {
+    let keep = live.of(prefix);
+    let mut out = vec![];
+    for o in repo.store.list_meta(prefix).await? {
+        let name = o.key[prefix.len()..].trim_end_matches(".pack");
+        if keep.contains(name) {
+            continue;
+        }
+        if now - o.modified < grace_secs {
+            report.kept_young += 1;
+            continue;
+        }
+        out.push(o);
+    }
+    Ok(out)
+}
+
+/// Delete one doomed object, checking the lease first (see [`sweep`]).
+pub async fn delete(repo: &Repo, lease: Option<&Lease>, key: &str) -> Result<()> {
+    if let Some(lease) = lease {
+        lease.check()?;
+    }
+    repo.store.delete(key).await
+}
+
+/// The time gc judges ages by.
+pub fn now_of(opts: &GcOptions) -> Result<i64> {
+    Ok(match opts.now {
         Some(now) => now,
         None => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64,
-    };
+    })
+}
+
+/// Mark, then delete. Under a `lease`, each delete first checks it ([`Lease::check`]): a gc
+/// that stalled (a long pause, a slow listing) may have lost its lease without knowing it,
+/// if the others stopped seeing it, took shared ones and reused objects it had marked
+/// unreachable. Its marks are stale then, so it deletes nothing more
+/// (`verify/gc.qnt`, `staleGcRefusesToDeleteRun`).
+async fn sweep(repo: &Repo, opts: &GcOptions, lease: Option<&Lease>) -> Result<GcReport> {
+    let (grace_secs, dry_run) = (opts.grace_secs, opts.dry_run);
+    let live = mark(repo).await?;
+    let now = now_of(opts)?;
     let mut report = GcReport {
-        live_commits: commits.len(),
-        live_pages: pages.len(),
-        live_packs: packs.len(),
-        live_chunks: chunks.len(),
+        live_commits: live.commits.len(),
+        live_pages: live.pages.len(),
+        live_packs: live.packs.len(),
+        live_chunks: live.chunks.len(),
         ..Default::default()
     };
-    for (prefix, live) in [
-        ("commits/", &commit_hex),
-        ("pages/", &page_hex),
-        ("packs/", &packs),
-        ("chunks/", &chunks),
-    ] {
-        for o in repo.store.list_meta(prefix).await? {
-            let name = o.key[prefix.len()..].trim_end_matches(".pack");
-            if live.contains(name) {
-                continue;
-            }
-            if now - o.modified < grace_secs {
-                report.kept_young += 1;
-                continue;
-            }
+    // Each kind is listed, then its doomed objects deleted, before the next is listed.
+    for prefix in SWEPT {
+        for o in doomed(repo, prefix, &live, now, grace_secs, &mut report).await? {
             if !dry_run {
-                if let Some(lease) = lease {
-                    lease.check()?;
-                }
-                repo.store.delete(&o.key).await?;
+                delete(repo, lease, &o.key).await?;
             }
             report.bytes_freed += o.size;
             report.deleted.push(o.key);

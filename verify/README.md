@@ -7,8 +7,8 @@ against request by request with
 [quint-refinements](https://github.com/ArchAstro/quint-refinements). Beside it: the store
 contract every backend follows, the branch policy every enforcement point decides, and the
 pull request protocol of `pail pr` (`pr.qnt`, below), the consumer of `pail events`
-(`events/events.qnt`, below) and, designed but not yet built, the workflow system pail
-Actions (`actions.qnt`, below).
+(`events/events.qnt`, below), drafts of unpublished changes (`drafts/drafts.qnt`, below)
+and, designed but not yet built, the workflow system pail Actions (`actions.qnt`, below).
 
 Layers, each importing those below. A feature is a set of pure steps (`xCan(s, ...)`:
 may it happen; `xNext(s, ...)`: the state after) over one shared state, so a new protocol
@@ -58,6 +58,12 @@ events/events.qnt ─── events/events_sim.qnt ──quint run──▶ safet
 events/events_scenarios.qnt ──compile──▶ events/events-refinements.json + tests/events_refinement/generated.rs
                                    │
 tests/events_refinement.rs ── the real events::Watcher over a file:// store, refs and sibling-area objects ──▶ same state after every step
+
+drafts/drafts.qnt ─── drafts/drafts_sim.qnt ──quint run──▶ safety + editsAreKept hold in every simulated interleaving
+   │
+drafts/drafts_scenarios.qnt ──compile──▶ drafts/drafts-refinements.json + tests/drafts_refinement/generated.rs
+                                   │
+tests/drafts_refinement.rs ── the real draft::{Edit, Publish, Discard} and gc steps over a file:// store ──▶ same state after every step
 ```
 
 ## Files
@@ -95,6 +101,12 @@ tests/events_refinement.rs ── the real events::Watcher over a file:// store,
 | `events/events_sim.qnt` | `events.qnt` under random interleavings, with a ghost for noPhantom, per-key order and cursorMonotone |
 | `mutate_events.sh` | Flips each design switch in a scratch copy and expects `events_sim.qnt` to find a violation |
 | `events/events-refinements.json`, `../tests/events_refinement/generated.rs` | Generated (do not edit) |
+| `drafts/drafts.qnt` | Drafts: edits, publish (seal, commit onto the base, finish, unseal, reseal), discard, crashes, other writers, gc; the properties (`safety`) and the design switches (`CAS`, `SEAL`, `FIND`, `EXACT`, `LEASE`, `ROOTS`) |
+| `drafts/drafts_scenarios.qnt` | `@conformance` runs: the interleavings the real drafts and gc must follow |
+| `drafts/drafts_sim.qnt` | `drafts.qnt` under random interleavings, with a ghost for `editsAreKept` |
+| `mutate_drafts.sh` | Flips each design switch in a scratch copy and expects `drafts_sim.qnt` to find a violation |
+| `drafts/drafts-refinements.json`, `../tests/drafts_refinement/generated.rs` | Generated (do not edit) |
+| `../tests/drafts_refinement.rs` | `draft::Edit`, `draft::Publish`, `draft::Discard` and `gc::{mark, doomed, delete}` against `drafts.qnt`, each client a `Repo` of its own over one `file://` bucket |
 | `../tests/events_refinement.rs` | `events::Watcher` (`observe`, `scan`, `mark`, `emit`, `save`, `open`) against `events.qnt`, for refs with a cursor file and for sibling-area objects with a cursor in the bucket |
 | `../tests/refinement.rs` | `Repo::commit`, `Repo::rewrite_ref`, `Repo::land_stack`, `Repo::successor` and `gc` against `pail.qnt`: real actors over a shared in-memory bucket |
 | `../tests/store_refinement.rs` | Each `Store` backend against `store_spec.qnt` |
@@ -110,6 +122,7 @@ npm run simulate    # random interleavings against `safety` (`step`, then writer
 npm run mutate:pr   # each design switch of pr.qnt off: the simulation must find a violation
 npm run witness:actions && npm run mutate:actions   # the cases actions.qnt reaches; each of its switches off is caught
 npm run simulate:events && npm run witness:events && npm run mutate:events   # the same for events/
+npm run simulate:drafts && npm run witness:drafts && npm run mutate:drafts   # the same for drafts/
 npm run compile     # after editing any .qnt file
 cd .. && cargo test --release --test refinement --test store_refinement --test policy_refinement --test pr_refinement --test events_refinement
 # GCS runs in `cargo test` against the in-process emulator (src/gcs_emulator.rs); as a process:
@@ -241,6 +254,110 @@ The refinement is not vacuous: the watcher with its mark dropped, its dirty keys
 unsure, its cursor moved at the mark (before the line), its dedupe off, `Unsure` equal to
 everything, deletions left out of `scan`, the mark not cleared by `save`, or its memory
 not updated by `emit`, each fails a scenario.
+
+## Drafts (`drafts/drafts.qnt`)
+
+A draft is someone's unpublished changes to a branch, kept in the bucket so any process can
+read and extend it (`src/draft.rs`): `drafts/<branch>/<id>`, holding a base commit, a change
+list and a state, written only by compare-and-swap. An edit uploads its files (create-only),
+then writes the draft. Publishing seals the draft, commits its change list onto its base with
+a marker naming the seal, and marks it published. A rebase moves an open draft's base to the
+head (how a conflict is resolved); a discard writes an open draft discarded. One draft, one
+branch, three clients, an outside writer and gc; any client may crash between two steps. Like `events/`, the files are
+in their own directory, so that the digests of the other generated artifacts do not change.
+
+| Property | Meaning |
+|---|---|
+| `draftIsComplete` | every blob an open or sealed draft names is stored |
+| `branchIsComplete` | every blob the branch names is stored |
+| `landsOnce` | a seal lands at most once |
+| `conflictedLandedNothing` | a publish told "conflict" landed nothing for its seal |
+| `publishedIsLanded` | a published draft's seal is on the branch |
+| `openIsUnpublished` | an open draft's last seal is not on the branch |
+| `editsAreKept` (sim) | an acknowledged edit is in the draft until it is published or the draft is discarded |
+
+`npm run mutate:drafts` switches each part off and expects `simSafety` to fail:
+
+| Switch off | Caught by |
+|---|---|
+| `CAS` (blind draft writes) | `editsAreKept`, `draftIsComplete`, `branchIsComplete` |
+| `SEAL` (commit what was read, then write it published) | `editsAreKept`, `landsOnce`, `conflictedLandedNothing`, `branchIsComplete` |
+| `FIND` (no look for the seal's marker once the head moved) | `conflictedLandedNothing`, `openIsUnpublished` |
+| `EXACT` (`Repo::commit`'s replay onto a moved head) | `landsOnce`, `conflictedLandedNothing`, `openIsUnpublished` |
+| `LEASE` (no shared lease from upload to draft write) | `draftIsComplete`, `branchIsComplete` |
+| `ROOTS` (gc does not mark drafts) | `draftIsComplete`, `branchIsComplete` |
+
+What the simulation found while the design was being written:
+
+1. Seals numbered per draft collided across incarnations: a draft discarded and started
+   again under the same key began its seals at 1, so a publish found the old incarnation's
+   marker on the branch, took it for its own landing and skipped its commit. A seal now
+   carries the draft's creation nonce (`DraftDoc::nonce`).
+2. Two publishes of one sealed draft (one resuming it while the other was still going) both
+   committed. `check_disjoint` compares the base with the head, not the history between, so
+   the second commit of the same change found no overlap and landed again; with a path moved
+   back to its base value meanwhile, it would have undone that change. Looking for the
+   marker after a conflict is not enough. The fix is `CommitOptions::exact_base`: a draft's
+   commit lands only onto its base, so the ref's compare-and-swap lets each seal land once,
+   and a publish that finds the head moved looks for its marker, then reseals onto the head
+   under a new seal (a commit of the old seal still in flight was made onto the old base).
+3. Without the seal, a publish that commits what it read leaves its blobs named by nothing
+   until the commit lands, and gc could delete them in between (`branchIsComplete`).
+4. Discard writes a tombstone (`Discarded`): stores have no conditional delete, and with a
+   delete an edit that read "no draft" could write over a draft created and discarded since.
+   Every draft write also bumps `rev`, so a store whose version hashes the bytes never gives
+   a version back.
+5. Letting a sealed draft be discarded (to get out of a publish that cannot finish) breaks
+   `branchIsComplete` at once: the publish still commits what the draft named, which gc no
+   longer keeps. Only open drafts are discarded.
+
+What an independent review of the first implementation found where the model abstracts (each
+now a scenario or a test that fails on the old code):
+
+6. Seals compared by count alone: a publish stalled at its unseal reopened the *next*
+   incarnation of the draft, sealed under the same count, in the middle of its publish
+   (`staleUnsealAcrossIncarnationsRun`). The model's seals are unique, the real ones are a
+   count per incarnation; `Finish` and `Unseal` now compare the nonce too.
+7. A publish whose seal was no longer the draft's (another resumed it, resealed and
+   published) reported its own landed change as a conflict
+   (`stalePublishAfterAnotherPublishedRun`). `PubMoved` and `PubUnseal` now start over
+   when the draft is not sealed under their seal.
+8. A conflict could never be resolved: nothing moved the base, so every later publish
+   conflicted again (`conflictResolvedByRebaseRun`, the `rebase` action).
+9. `exact_base` still joined combining when another writer's intent was pending, and then
+   reported the head moved while it was still the base: a publish resealed for as long as a
+   crashed writer's intent stayed pending (`tests/drafts.rs`,
+   `a_pending_intent_does_not_hold_up_a_publish`). It now swaps from the head it read.
+10. A deleted branch failed the commit with an error and left the draft sealed, neither
+    editable nor discardable (`a_deleted_branch_opens_the_draft_again`); it now reports a
+    conflict and opens the draft.
+
+Where the real code differs from the model: `Repo::commit` is one step (its lease, retries
+and lost replies are `pail.qnt`'s). With `exact_base` it never replays onto a moved head and
+never combines: it swaps from the head it read even while another writer's intent is
+pending, which lands later on top (this costs the combining writer a round, not
+correctness); the lease protocol is assumed (a crashed client's lease is released by the
+harness, as it would expire); an edit is one path, the real one several. The harness reads
+the whole model state back from the bucket after every step: the draft, the branch's
+commits and trees, which packs exist and their ages, and each client's phase, outcome and
+lease record (`Repo::lease_probe`). It is not vacuous: the real code with the marker search
+removed, replay onto a moved head, gc not marking drafts, a blind draft write, no edit lease,
+discard not writing the tombstone, seals compared without the nonce, no restart of a stale
+seal, a rebase that does not move the base, or edits refused after a publish each fails a
+scenario.
+
+Not modelled yet:
+- Branch policy for `drafts/` (`policy.qnt`): `pail serve` refuses draft writes as outside
+  pail's layout (reads are allowed), and the ArchDev gateway's port of the policy likewise.
+- Rewrites (`rewrite.qnt`) of a branch under a sealed draft: a reset back to the base after
+  a seal landed lets it land again; a squash that moves the marker below the base's
+  generation hides it from the marker search.
+- Liveness: on a branch committed to faster than a publish's round trip, a publish keeps
+  resealing onto the moving head.
+- gc keeps what a draft's change list names, not its base commit: on a deleted branch an open
+  draft's base can be collected, and reading its unchanged files then fails.
+- Draft objects are never deleted (a published or discarded one stays as a tombstone, read
+  by every gc).
 
 ## The store contract (`store_scenarios.qnt`)
 
