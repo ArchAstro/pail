@@ -235,8 +235,8 @@ pub struct AwsKeys {
     pub session_token: Option<String>,
 }
 
-/// What a helper hands back.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// What a helper hands back. Its `Debug` hides the secrets.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Credential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
@@ -244,6 +244,16 @@ pub struct Credential {
     pub aws: Option<AwsKeys>,
     /// Unix seconds.
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("aws", &self.aws.as_ref().map(|_| "<redacted>"))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl Credential {
@@ -259,12 +269,43 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Where a store gets its credentials. [`Store::open_with`](crate::store::Store::open_with)
+/// takes one from the caller, so a process serving many people can open one store per person
+/// without config files, environment variables or helper processes. The command line uses
+/// [`Source`], which runs a provider.
+#[async_trait::async_trait]
+pub trait CredentialSource: Send + Sync + std::fmt::Debug {
+    /// A credential to send now: a token for GCS and `https://` stores, keys for S3. Called
+    /// whenever the store needs one, so cache inside.
+    async fn credential(&self) -> Result<Credential>;
+
+    /// The store refused a credential from this source: drop any cached copy. True when
+    /// asking again could return a different one (the request is retried once), false when it
+    /// cannot. Requests in flight on the same credential may each call this, including after
+    /// a fresh one was fetched, so only drop a cache: never discard credentials not yet handed
+    /// out. Called from async code: do not block.
+    fn invalidate(&self) -> bool;
+}
+
+/// A fixed credential, such as a token minted for one request: never refreshed, so a refusal
+/// is final.
+#[async_trait::async_trait]
+impl CredentialSource for Credential {
+    async fn credential(&self) -> Result<Credential> {
+        Ok(self.clone())
+    }
+
+    fn invalidate(&self) -> bool {
+        false
+    }
+}
+
 /// Runs a provider and caches what it returns, in memory and on disk.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Source {
     provider: Provider,
     store: String,
-    mem: Mutex<Option<Credential>>,
+    mem: Arc<Mutex<Option<Credential>>>,
 }
 
 impl Source {
@@ -274,7 +315,7 @@ impl Source {
             Arc::new(Source {
                 provider: provider.clone(),
                 store: store.to_string(),
-                mem: Mutex::new(None),
+                mem: Arc::new(Mutex::new(None)),
             })
         })
     }
@@ -413,13 +454,25 @@ fn write_private(p: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[async_trait::async_trait]
+impl CredentialSource for Source {
+    async fn credential(&self) -> Result<Credential> {
+        // Running the provider blocks (a child process, the disk cache).
+        let s = self.clone();
+        tokio::task::spawn_blocking(move || s.get()).await?
+    }
+
+    fn invalidate(&self) -> bool {
+        Source::invalidate(self);
+        true
+    }
+}
+
 // ---------- object_store adapters ----------
 
-async fn fetch(src: &Arc<Source>) -> object_store::Result<Credential> {
-    let s = src.clone();
-    tokio::task::spawn_blocking(move || s.get())
+async fn fetch(src: &Arc<dyn CredentialSource>) -> object_store::Result<Credential> {
+    src.credential()
         .await
-        .map_err(|e| generic(e.to_string()))?
         .map_err(|e| generic(format!("{e:#}")))
 }
 
@@ -431,7 +484,7 @@ fn generic(msg: String) -> object_store::Error {
 }
 
 #[derive(Debug)]
-pub struct GcsProvider(pub Arc<Source>);
+pub struct GcsProvider(pub Arc<dyn CredentialSource>);
 
 #[async_trait::async_trait]
 impl object_store::CredentialProvider for GcsProvider {
@@ -446,7 +499,7 @@ impl object_store::CredentialProvider for GcsProvider {
 }
 
 #[derive(Debug)]
-pub struct AwsProvider(pub Arc<Source>);
+pub struct AwsProvider(pub Arc<dyn CredentialSource>);
 
 #[async_trait::async_trait]
 impl object_store::CredentialProvider for AwsProvider {
@@ -466,7 +519,7 @@ impl object_store::CredentialProvider for AwsProvider {
 
 /// Bearer tokens for `https://` stores.
 #[derive(Debug)]
-pub struct BearerProvider(pub Arc<Source>);
+pub struct BearerProvider(pub Arc<dyn CredentialSource>);
 
 impl BearerProvider {
     pub async fn token(&self) -> object_store::Result<String> {
@@ -522,6 +575,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(missing.contains("pail auth install nope"), "{missing}");
+    }
+
+    #[test]
+    fn debug_output_hides_secrets() {
+        let c = parse(br#"{"token":"secret-token","aws":{"access_key_id":"k","secret_access_key":"secret-key"},"expires_at":5}"#).unwrap();
+        let shown = format!("{c:?}");
+        assert!(
+            !shown.contains("secret") && shown.contains("expires_at: 5"),
+            "{shown}"
+        );
     }
 
     #[test]

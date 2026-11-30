@@ -74,6 +74,15 @@ impl Stats {
     }
 }
 
+/// What [`Store::open_with`] needs besides the URL.
+#[derive(Clone, Debug, Default)]
+pub struct OpenOptions {
+    /// The credentials to send; `None` uses the cloud SDK's ambient chain.
+    pub credentials: Option<Arc<dyn crate::creds::CredentialSource>>,
+    /// A GCS emulator's base URL (tests).
+    pub gcs_base: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<dyn ObjectStore>,
@@ -84,7 +93,7 @@ pub struct Store {
     pub stats: Arc<Stats>,
     /// The credential provider's cache, dropped when the store answers 401 so the next request
     /// fetches a fresh credential (a provider's idea of expiry can be wrong).
-    creds: Option<Arc<crate::creds::Source>>,
+    creds: Option<Arc<dyn crate::creds::CredentialSource>>,
     /// The time leases are judged by (`lease`); the system's unless a test moves its own.
     clock: Arc<dyn crate::clock::Clock>,
 }
@@ -114,7 +123,39 @@ impl Store {
     ) -> Result<Store> {
         let cfg = crate::config::Config::load(repo_dir);
         let choice = crate::creds::choose(url, &cfg)?;
-        let helper = crate::creds::Source::new(&choice.provider, url);
+        let mut credentials = crate::creds::Source::new(&choice.provider, url)
+            .map(|s| s as Arc<dyn crate::creds::CredentialSource>);
+        let is_gcs = url::Url::parse(url).is_ok_and(|u| u.scheme() == "gs");
+        if credentials.is_none() && gcs_base.is_none() && is_gcs {
+            // e.g. `PAIL_GCS_TOKEN=$(gcloud auth print-access-token)`
+            if let Ok(token) = std::env::var("PAIL_GCS_TOKEN") {
+                credentials = Some(Arc::new(crate::creds::Credential {
+                    token: Some(token),
+                    aws: None,
+                    expires_at: u64::MAX,
+                }));
+            }
+        }
+        Store::open_with(
+            url,
+            OpenOptions {
+                credentials,
+                gcs_base,
+            },
+        )
+    }
+
+    /// Open a store with the credentials the caller gives, reading no pail config, no
+    /// `PAIL_*` credential variables and running no provider: for a process that serves many
+    /// people, each with their own store handle. Without `credentials`, S3 and GCS use the
+    /// cloud SDK's ambient chain (`AWS_*`, `GOOGLE_*`, gcloud ADC) and `https://` stores send
+    /// no token. Non-credential S3 and GCS settings (endpoint, region) still come from the
+    /// SDK's environment variables.
+    pub fn open_with(url: &str, opts: OpenOptions) -> Result<Store> {
+        let OpenOptions {
+            credentials,
+            gcs_base,
+        } = opts;
         let parsed = url::Url::parse(url).with_context(|| format!("invalid store url {url}"))?;
         let prefix = parsed.path().trim_matches('/').to_string();
         let stats = Arc::new(Stats::default());
@@ -138,7 +179,7 @@ impl Store {
                 let mut b = AmazonS3Builder::from_env()
                     .with_bucket_name(bucket)
                     .with_conditional_put(S3ConditionalPut::ETagMatch);
-                if let Some(src) = helper.clone() {
+                if let Some(src) = credentials.clone() {
                     b = b.with_credentials(Arc::new(crate::creds::AwsProvider(src)));
                 }
                 let s3 = b.build()?;
@@ -148,20 +189,19 @@ impl Store {
                     local_root: None,
                     url: url.to_string(),
                     stats,
-                    creds: helper,
+                    creds: credentials,
                     clock: crate::clock::system(),
                 })
             }
             "gs" => {
                 let bucket = parsed.host_str().ok_or_else(|| anyhow!("missing bucket"))?;
                 let mut b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
+                let mut creds = credentials;
                 if let Some(base) = gcs_base {
                     b = b.with_base_url(&base).with_bearer_token("emulator");
-                } else if let Some(src) = helper.clone() {
+                    creds = None;
+                } else if let Some(src) = creds.clone() {
                     b = b.with_credentials(Arc::new(crate::creds::GcsProvider(src)));
-                } else if let Ok(token) = std::env::var("PAIL_GCS_TOKEN") {
-                    // e.g. `PAIL_GCS_TOKEN=$(gcloud auth print-access-token)`
-                    b = b.with_bearer_token(token);
                 }
                 Ok(Store {
                     inner: Arc::new(b.build()?),
@@ -169,13 +209,13 @@ impl Store {
                     local_root: None,
                     url: url.to_string(),
                     stats,
-                    creds: helper,
+                    creds,
                     clock: crate::clock::system(),
                 })
             }
             "https" | "http" => {
                 // A pail proxy: the whole URL is the repository; keys are relative to it.
-                let auth = helper
+                let auth = credentials
                     .clone()
                     .map(|src| Arc::new(crate::creds::BearerProvider(src)));
                 let http = crate::httpstore::HttpStore::new(url, auth)?;
@@ -185,7 +225,7 @@ impl Store {
                     local_root: None,
                     url: url.to_string(),
                     stats,
-                    creds: helper,
+                    creds: credentials,
                     clock: crate::clock::system(),
                 })
             }
@@ -583,10 +623,7 @@ impl Store {
     /// no provider cache to drop (ambient credentials): retrying would not change anything.
     fn drop_credentials(&self) -> bool {
         match &self.creds {
-            Some(c) => {
-                c.invalidate();
-                true
-            }
+            Some(c) => c.invalidate(),
             None => false,
         }
     }
