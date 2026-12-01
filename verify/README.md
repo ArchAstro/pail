@@ -39,9 +39,12 @@ scenarios.qnt ──compile──▶ quint-refinements.json + tests/refinement/g
                                    │
 tests/refinement.rs ── real commit, rewrite_ref, land_stack and gc, gated store ──▶ same state after every step
 
-policy_scenarios.qnt ──compile──▶ policy/policy-refinements.json
-                                    ├─▶ tests/policy_refinement/generated.rs  (pail)
-                                    └─▶ policy/pailpolicy_refinement_gen_test.go (gateway)
+store_scenarios.qnt ──compile──▶ store-refinements.json + tests/store_refinement/generated.rs (Rust)
+                    └─compile──▶ ../go/store/store-refinements.json + store_refinement_gen_test.go (Go)
+
+policy_scenarios.qnt ──compile──▶ ../go/policy/policy-refinements.json
+                                    ├─▶ tests/policy_refinement/generated.rs  (Rust)
+                                    └─▶ ../go/policy/policy_refinement_gen_test.go (Go)
 
 pr.qnt ─── pr_sim.qnt ──quint run──▶ safety + history properties hold in every simulated interleaving
    │
@@ -94,8 +97,8 @@ tests/drafts_refinement.rs ── the real draft::{Edit, Publish, Discard} and g
 | `actions/actions_scenarios.qnt` | `@conformance` runs: the interleavings the orchestrator and runner must follow (run by `quint test`; not yet compiled into a harness) |
 | `actions/actions_sim.qnt` | `actions.qnt` under random interleavings, with a ghost for the history properties |
 | `mutate_actions.sh` | Flips each design switch in a scratch copy and expects `actions_sim.qnt` to find a violation |
-| `quint-refinements.json`, `store-refinements.json`, `policy/policy-refinements.json`, `pr-refinements.json` | Generated scenario artifacts (do not edit) |
-| `../tests/*/generated.rs`, `policy/pailpolicy_refinement_gen_test.go` | Generated Rust traits and Go interface (do not edit) |
+| `quint-refinements.json`, `store-refinements.json`, `pr-refinements.json`, `../go/store/store-refinements.json`, `../go/policy/policy-refinements.json` | Generated scenario artifacts (do not edit) |
+| `../tests/*/generated.rs`, `../go/*/*_refinement_gen_test.go` | Generated Rust traits and Go interfaces (do not edit) |
 | `events/events.qnt` | The `pail events` consumer: keys with versions, notifications that are lost, repeated and reordered, a cursor, crashes; the properties (`safety`) and the design switches (`RESCAN_ON_START`, `CURSOR_AFTER_EMIT`, `WRITE_AHEAD`, `RE_READ`, `SAFETY_POLL`, `DEDUPE`) |
 | `events/events_scenarios.qnt` | `@conformance` runs: the interleavings the watcher must follow |
 | `events/events_sim.qnt` | `events.qnt` under random interleavings, with a ghost for noPhantom, per-key order and cursorMonotone |
@@ -111,6 +114,8 @@ tests/drafts_refinement.rs ── the real draft::{Edit, Publish, Discard} and g
 | `../tests/refinement.rs` | `Repo::commit`, `Repo::rewrite_ref`, `Repo::land_stack`, `Repo::successor` and `gc` against `pail.qnt`: real actors over a shared in-memory bucket |
 | `../tests/store_refinement.rs` | Each `Store` backend against `store_spec.qnt` |
 | `../tests/policy_refinement.rs` | `Policy::parse`, `Policy::decide`, `policy::request_op` against `policy.qnt` |
+| `../go/store/store_refinement_test.go` | Each Go store backend (memory, file, GCS, S3) against `store_spec.qnt` |
+| `../go/policy/policy_refinement_test.go` | The Go `policy.Parse`, `Decide` and `RequestOp` against `policy.qnt` |
 | `../tests/pr_refinement.rs` | The real `extensions/pail-pr` against `pr.qnt`: processes whose `put` and `land` a shim (`tests/pr_refinement/shim.py`) holds |
 
 ## Run

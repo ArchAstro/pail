@@ -8,7 +8,7 @@ use quint_refinements::{
     quint_ownership, refine_scenario,
 };
 
-const TRACES: &str = include_str!("../../verify/policy/policy-refinements.json");
+const TRACES: &str = include_str!("../../go/policy/policy-refinements.json");
 
 quint_ownership! {
     const DECIDE = {
