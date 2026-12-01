@@ -1186,3 +1186,64 @@ async fn materialize_streams_to_disk_and_fills_the_cache() {
         content(1)
     );
 }
+
+/// Store a page as it is, without checks, as a hostile writer could.
+async fn put_raw_page(repo: &Repo, page: pail::manifest::Page) -> Hash {
+    let b = pail::manifest::build_page(page);
+    repo.store
+        .put_new(&pail::objects::page_key(&b.hash), b.data)
+        .await
+        .unwrap();
+    b.hash
+}
+
+/// A node page with no children is a corrupt tree, not a panic.
+#[tokio::test]
+async fn a_node_with_no_children_is_corrupt() {
+    let (_d, repo) = temp_repo();
+    let root = put_raw_page(
+        &repo,
+        pail::manifest::Page::Node {
+            level: 2,
+            children: vec![],
+        },
+    )
+    .await;
+    let err = repo.entries(root).await.unwrap_err();
+    assert!(format!("{err:#}").contains("corrupt manifest"), "{err:#}");
+}
+
+/// Two tiny pages that name each other thousands of times would make the walk build
+/// millions of references; a level that names a page twice is refused instead.
+#[tokio::test]
+async fn a_tree_that_repeats_a_page_is_refused() {
+    use pail::manifest::{Child, Page};
+    let (_d, repo) = temp_repo();
+    let leaf = put_raw_page(&repo, Page::Leaf(vec![fake_entry("a", 1)])).await;
+    let child = |i: usize, hash: Hash| Child {
+        key: format!("k{i:05}"),
+        hash,
+        files: 1,
+        bytes: 1,
+    };
+    let mid = put_raw_page(
+        &repo,
+        Page::Node {
+            level: 1,
+            children: (0..3000).map(|i| child(i, leaf)).collect(),
+        },
+    )
+    .await;
+    let root = put_raw_page(
+        &repo,
+        Page::Node {
+            level: 2,
+            children: (0..3000).map(|i| child(i, mid)).collect(),
+        },
+    )
+    .await;
+    for top in [root, mid] {
+        let err = repo.leaf_refs(top).await.unwrap_err();
+        assert!(format!("{err:#}").contains("repeat or overlap"), "{err:#}");
+    }
+}

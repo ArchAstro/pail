@@ -75,7 +75,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos + n > self.buf.len() {
+        if n > self.buf.len() - self.pos {
             bail!("unexpected end of data");
         }
         let s = &self.buf[self.pos..self.pos + n];
@@ -96,6 +96,17 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A length near usize::MAX is a short read, not an overflow.
+    #[test]
+    fn huge_lengths_are_errors() {
+        let mut w = Writer::default();
+        w.u8(1);
+        w.varint(u64::MAX);
+        let mut r = Reader::new(&w.buf);
+        r.u8().unwrap();
+        assert!(r.bytes().is_err());
+    }
 
     #[test]
     fn varint_roundtrip() {

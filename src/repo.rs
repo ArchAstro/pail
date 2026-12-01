@@ -1081,16 +1081,42 @@ impl Repo {
             return Ok((if c.files == 0 { vec![] } else { vec![c] }, internal));
         }
         internal.insert(root);
+        // A real tree never names a page twice in one level, and its keys rise across the
+        // level: each page covers its own range of paths. Anything else is refused, so a
+        // hostile tree of a few tiny pages that name each other many times cannot make the
+        // walk allocate without bound, and a node with no children cannot end it early.
+        let mut level = top.level();
         let mut level_pages = vec![top];
         loop {
-            let children: Vec<Child> = level_pages
-                .iter()
-                .flat_map(|p| match &**p {
-                    Page::Node { children, .. } => children.clone(),
-                    Page::Leaf(_) => vec![],
-                })
-                .collect();
-            let level = level_pages[0].level();
+            let mut children: Vec<Child> = vec![];
+            let mut seen = HashSet::new();
+            for p in &level_pages {
+                let Page::Node {
+                    level: l,
+                    children: cs,
+                } = &**p
+                else {
+                    bail!(
+                        "corrupt manifest under {}: a leaf among level-{level} pages",
+                        root.short()
+                    );
+                };
+                if *l != level || cs.is_empty() {
+                    bail!(
+                        "corrupt manifest under {}: a malformed level-{level} page",
+                        root.short()
+                    );
+                }
+                for c in cs {
+                    if !seen.insert(c.hash) || children.last().is_some_and(|p| c.key <= p.key) {
+                        bail!(
+                            "corrupt manifest under {}: pages repeat or overlap",
+                            root.short()
+                        );
+                    }
+                    children.push(c.clone());
+                }
+            }
             if level == 1 {
                 return Ok((children, internal));
             }
@@ -1100,6 +1126,7 @@ impl Repo {
                 PARALLELISM,
             )
             .await?;
+            level -= 1;
         }
     }
 
