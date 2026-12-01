@@ -83,6 +83,7 @@ module policy {
   pure val REFS: Text = ["r", "e", "f", "s", "/"]
   pure val INTENTS: Text = ["i", "n", "t", "e", "n", "t", "s", "/"]
   pure val REFLOG: Text = ["r", "e", "f", "l", "o", "g", "/"]
+  pure val DRAFTS: Text = ["d", "r", "a", "f", "t", "s", "/"]
   pure val LOCKS: Text = ["l", "o", "c", "k", "s", "/"]
   pure val SHARED: Text = ["s", "h", "a", "r", "e", "d", "-"]
   pure val EXCLUSIVE: Text = ["e", "x", "c", "l", "u", "s", "i", "v", "e", "-"]
@@ -218,15 +219,17 @@ module policy {
     p.branches.keys().exists(g => isAny(c, p.branches.get(g).writers))
 
   /// The branch a branch object belongs to, if `key` is one: `refs/<b>`,
-  /// `intents/<b>/<id>`, `reflog/<b>/<ts>`.
+  /// `intents/<b>/<id>`, `reflog/<b>/<ts>`, `drafts/<b>/<id>`. A draft is the branch's: only
+  /// who may write the branch may edit, publish or discard one of it.
   pure def isBranchKey(key: Text): bool =
-    startsWith(key, REFS) or startsWith(key, INTENTS) or startsWith(key, REFLOG)
+    startsWith(key, REFS) or startsWith(key, INTENTS) or startsWith(key, REFLOG) or startsWith(key, DRAFTS)
 
   /// The branch of a branch object (`isBranchKey`).
   pure def branchOf(key: Text): Span =
     if (startsWith(key, REFS)) { start: REFS.length(), end: key.length() }
     else if (startsWith(key, INTENTS)) { start: INTENTS.length(), end: lastSlash(key, INTENTS.length()) }
-    else { start: REFLOG.length(), end: lastSlash(key, REFLOG.length()) }
+    else if (startsWith(key, REFLOG)) { start: REFLOG.length(), end: lastSlash(key, REFLOG.length()) }
+    else { start: DRAFTS.length(), end: lastSlash(key, DRAFTS.length()) }
 
   pure def allows(p: Policy, c: Caller, op: Op, key: Text): bool =
     if (op == Read) isAny(c, p.readers)

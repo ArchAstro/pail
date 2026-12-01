@@ -3298,7 +3298,8 @@ async fn policy_cmd(
             };
             let key = if key.contains('/')
                 && [
-                    "refs/", "intents/", "reflog/", "commits/", "pages/", "packs/", "chunks/",
+                    "refs/", "intents/", "reflog/", "drafts/", "commits/", "pages/", "packs/",
+                    "chunks/",
                 ]
                 .iter()
                 .any(|p| key.starts_with(p))

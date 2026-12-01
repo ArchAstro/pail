@@ -51,6 +51,7 @@ places that enforce it. None of them needs a stateful server.
    | Object | Write needs |
    |---|---|
    | `refs/<b>`, `intents/<b>/…`, `reflog/<b>/…` | a writer of `<b>` (so combining stays among `<b>`'s writers) |
+   | `drafts/<b>/…` | a writer of `<b>` (who could publish the draft) |
    | `commits/ pages/ packs/ chunks/` | create: a writer of *any* branch. Delete/overwrite: `gc` |
    | `HEAD` (default branch) | an admin |
    | anything, read | a reader |
@@ -135,13 +136,23 @@ dev ──────── token ───────────▶ GCS: all
    |---|---|---|
    | read | `objectViewer` | name under the repository; list with its prefix |
    | content | `objectCreator` | `commits/ pages/ packs/ chunks/`; create-only, since overwrite needs delete |
-   | branches | `objectAdmin` | per writable pattern: `refs/`, `intents/`, `reflog/`, minus more specific patterns the caller may not write |
+   | branches | `objectAdmin` | per writable pattern: `refs/`, `intents/`, `reflog/`, `drafts/`, minus more specific patterns the caller may not write |
    | gc | `objectAdmin` | content prefixes |
    | admin | `objectAdmin` | `HEAD` |
 5. **Limits** (measured on STS, 2026-10): at most 10 rules per boundary; one condition is
    rejected somewhere between 664 and 856 characters. Pail packs branch grants into conditions
-   of at most 600 characters and errors if a policy needs more than 10 rules. In practice that
-   is about 20 writable patterns per identity.
+   of at most 600 characters and errors if a policy needs more than 10 rules. Each writable
+   pattern takes four grants (`refs/`, `intents/`, `reflog/`, `drafts/`), so how many fit
+   depends on the names: a caller who is also reader, gc and admin of `gs://pail-prod/team/app`
+   fits 8 `*` patterns (11 before drafts had a grant). Past that, `pail policy token` errors
+   rather than mint a narrower token.
+   Intents, reflog entries and drafts are granted by prefix (`intents/main/`), and a prefix
+   also covers sub-branches (`intents/main/x/…` is branch `main/x`) and, for `main/*`, the
+   parent's own objects (`intents/main/<id>`). The boundary leaves out sub-branches other
+   rules give to others; when the rule for the rest is someone else's, no prefix can say
+   "`main` but not `main/…`", and `pail policy token` refuses with the rule to add (for
+   example `main/*` for `main`'s writers). A test checks, over every policy of a few
+   overlapping patterns, that no token writes another writer's branch objects.
 6. **Verified on GCS** (`scripts/gcs-branch-protection-test.sh`, 12 cases, all enforced):
    alice's token reads `main`, cannot CAS or overwrite `refs/main`, cannot write
    `intents/main/`, `_policy` or `release/*`, cannot delete a commit object, can create

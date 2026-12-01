@@ -1818,6 +1818,28 @@ fn proxy_enforces_branch_policy() {
     .unwrap();
     assert_eq!(check.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&check.stdout).contains("main is protected"));
+    // A draft key is checked as the draft's branch, not read as a branch name.
+    let check = cmd(
+        &t,
+        &[
+            "--store",
+            &direct,
+            "policy",
+            "check",
+            "--as",
+            "user:alice",
+            "write",
+            "drafts/main/ws-1",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("main is protected"),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
     let req = pail(&t, &["--store", &direct, "policy", "requirements", "main"]);
     assert!(
         req.contains("\"approvals\": 1") && req.contains("\"test\""),

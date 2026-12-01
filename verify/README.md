@@ -347,8 +347,6 @@ seal, a rebase that does not move the base, or edits refused after a publish eac
 scenario.
 
 Not modelled yet:
-- Branch policy for `drafts/` (`policy.qnt`): `pail serve` refuses draft writes as outside
-  pail's layout (reads are allowed), and the ArchDev gateway's port of the policy likewise.
 - Rewrites (`rewrite.qnt`) of a branch under a sealed draft: a reset back to the base after
   a seal landed lets it land again; a squash that moves the marker below the base's
   generation hides it from the marker search.
@@ -400,8 +398,11 @@ scenarios through a generated adapter, so none keeps a hand-written copy of the 
   then a null, or branch rules. Unknown fields are ignored.
 - The obligations inline every helper, so `policy.qnt` binds values used twice with
   `Set(v).exists(x => ...)`, and the artifacts are written `--compact`.
+- `drafts/<b>/<id>` is a branch object like `intents/<b>/<id>`: written by `<b>`'s writers
+  (`draftsStdRun`, `draftsStrictRun`, `draftsNestedRun`, `draftRequestOpsRun`).
 - Mutating `src/policy.rs` (prefix order, branch of an intent, the exclusive lease, `PUT`
-  of content, version, globs, `HEAD`, default readers): every mutant fails a scenario.
+  of content, version, globs, `HEAD`, default readers, drafts outside the branch kinds):
+  every mutant fails a scenario.
 - The gateway copies `policy/` (artifact and Go interface) into
   `internal/gateway/`; refresh that copy when the model changes.
 

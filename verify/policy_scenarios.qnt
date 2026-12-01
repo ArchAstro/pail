@@ -536,5 +536,82 @@ module policyScenarios {
     .then(all { assert(state.answer == Mapped(Write)), state' = state })
     .then(requestOp("GET", ["H", "E", "A", "D"] /* HEAD */, ""))
     .then(all { assert(state.answer == Mapped(Read)), state' = state })
-}
 
+  /// Drafts under the `std` policy: a draft of a branch is written by who may write that branch.
+  /// @conformance
+  run draftsStdRun = init
+    .then(load(STD))
+    .then(all { assert(state.policy != Invalid), state' = state })
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })  // a draft of protected main is not alice's to edit
+    .then(decide({ principal: "lander", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // main's writer
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "p", "r", "/", "h", "e", "l", "l", "o", "/", "w", "1"] /* drafts/pr/hello/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // pr/hello is open to *
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "p", "r", "/", "a", "/", "b", "/", "w", "1"] /* drafts/pr/a/b/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // nested branch pr/a/b: the branch is all but the last segment
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "r", "e", "l", "e", "a", "s", "e", "/", "2", "0", "2", "6", "/", "w", "1"] /* drafts/release/2026/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })  // drafts/release/2026/w1 -> branch release/2026
+    .then(decide({ principal: "lander", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "r", "e", "l", "e", "a", "s", "e", "/", "2", "0", "2", "6", "/", "w", "1"] /* drafts/release/2026/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "_", "p", "o", "l", "i", "c", "y", "/", "w", "1"] /* drafts/_policy/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })  // _policy is protected by its own rule
+    .then(decide({ principal: "user:root", groups: Set("role:admin") }, Write, ["d", "r", "a", "f", "t", "s", "/", "_", "p", "o", "l", "i", "c", "y", "/", "w", "1"] /* drafts/_policy/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })
+    .then(decide({ principal: "user:alice", groups: Set() }, Delete, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })  // delete needs a branch writer, same as write
+    .then(decide({ principal: "lander", groups: Set() }, Delete, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })
+    .then(decide({ principal: "user:alice", groups: Set() }, Read, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // readers read drafts (gc marks from them)
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n"] /* drafts/main */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // no '/' after the prefix: the branch is empty, which only the * rule matches (as intents/main)
+
+  /// Drafts under the `strict` policy: no draft of a branch no rule names.
+  /// @conformance
+  run draftsStrictRun = init
+    .then(load(STRICT))
+    .then(all { assert(state.policy != Invalid), state' = state })
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })
+    .then(decide({ principal: "lander", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })
+    .then(decide({ principal: "lander", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "f", "e", "a", "t", "u", "r", "e", "/", "w", "1"] /* drafts/feature/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })  // unnamed branches are writable by nobody, drafts of them too
+    .then(decide({ principal: "lander", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n"] /* drafts/main */))
+    .then(all { assert(state.answer == Denied), state' = state })  // same shape under a policy without a * rule
+    .then(decide({ principal: "lander", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "x", "/", "m", "a", "i", "n", "/", "w", "1"] /* draftsx/main/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })  // not under drafts/: outside pail's layout
+
+  /// Drafts under the `nested` policy: the most specific rule for the draft's branch decides.
+  /// @conformance
+  run draftsNestedRun = init
+    .then(load(NESTED))
+    .then(all { assert(state.policy != Invalid), state' = state })
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "p", "r", "/", "a", "/", "c", "/", "w", "1"] /* drafts/pr/a/c/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // pr/a/* is alice's
+    .then(decide({ principal: "user:bob", groups: Set("group:eng") }, Write, ["d", "r", "a", "f", "t", "s", "/", "p", "r", "/", "a", "/", "c", "/", "w", "1"] /* drafts/pr/a/c/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })  // pr/a/* beats pr/*
+    .then(decide({ principal: "user:bob", groups: Set("group:eng") }, Write, ["d", "r", "a", "f", "t", "s", "/", "p", "r", "/", "a", "/", "b", "/", "w", "1"] /* drafts/pr/a/b/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // exact pr/a/b is bob's
+    .then(decide({ principal: "user:alice", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "p", "r", "/", "a", "/", "b", "/", "w", "1"] /* drafts/pr/a/b/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })
+    .then(decide({ principal: "user:carol", groups: Set("group:eng") }, Write, ["d", "r", "a", "f", "t", "s", "/", "p", "r", "/", "x", "/", "w", "1"] /* drafts/pr/x/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // pr/* is eng's
+    .then(decide({ principal: "user:nobody", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "r", "e", "l", "e", "a", "s", "e", "/", "h", "o", "t", "f", "i", "x", "/", "w", "1"] /* drafts/release/hotfix/w1 */))
+    .then(all { assert(state.answer == Allowed), state' = state })  // exact release/hotfix beats release/*
+    .then(decide({ principal: "user:nobody", groups: Set() }, Write, ["d", "r", "a", "f", "t", "s", "/", "r", "e", "l", "e", "a", "s", "e", "/", "o", "t", "h", "e", "r", "/", "w", "1"] /* drafts/release/other/w1 */))
+    .then(all { assert(state.answer == Denied), state' = state })
+
+  /// Which op a draft request is: a draft is a branch object, rewritten in place, never content.
+  /// @conformance
+  run draftRequestOpsRun = init
+    .then(requestOp("PUT", ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */, ""))
+    .then(all { assert(state.answer == Mapped(Write)), state' = state })
+    .then(requestOp("PUT", ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */, "*"))
+    .then(all { assert(state.answer == Mapped(Write)), state' = state })
+    .then(requestOp("DELETE", ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */, ""))
+    .then(all { assert(state.answer == Mapped(Write)), state' = state })
+    .then(requestOp("GET", ["d", "r", "a", "f", "t", "s", "/", "m", "a", "i", "n", "/", "w", "1"] /* drafts/main/w1 */, ""))
+    .then(all { assert(state.answer == Mapped(Read)), state' = state })
+}
