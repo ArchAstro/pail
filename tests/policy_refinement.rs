@@ -26,7 +26,7 @@ fn policy_refines_the_policy_model() {
     }
     assert_eq!(
         results.len(),
-        16,
+        20,
         "every scenario in verify/policy_scenarios.qnt ran"
     );
 }

@@ -27,6 +27,7 @@
 //!
 //! ```text
 //! refs/<b>, intents/<b>/…, reflog/<b>/…   a writer of <b> (combining stays among <b>'s writers)
+//! drafts/<b>/…                            a writer of <b> (who could publish the draft)
 //! commits/ pages/ packs/ chunks/          create: a writer of any branch; delete/overwrite: gc
 //! locks/shared-…                          a writer of any branch (its lease while it writes)
 //! locks/exclusive-…                       gc (its lease while it deletes)
@@ -48,6 +49,8 @@ pub const BRANCH: &str = "_policy";
 pub const FILE: &str = "policy.json";
 
 const CONTENT: &[&str] = &["commits/", "pages/", "packs/", "chunks/"];
+/// Objects that belong to one branch, written by its writers.
+const BRANCH_KINDS: [&str; 4] = ["refs/", "intents/", "reflog/", "drafts/"];
 /// Longest condition put in one access-boundary rule (STS accepted 664, rejected 856).
 const CONDITION_BUDGET: usize = 600;
 /// GCS's limit on rules in one Credential Access Boundary.
@@ -218,13 +221,14 @@ impl Policy {
                 deny("not a reader of this repository")
             };
         }
-        let branch_key = ["refs/", "intents/", "reflog/"]
+        let branch_key = BRANCH_KINDS
             .iter()
             .find_map(|p| key.strip_prefix(p).map(|rest| (*p, rest)));
         if let Some((kind, rest)) = branch_key {
             let branch = match kind {
                 "refs/" => rest.to_string(),
-                // intents/<branch>/<id>.json and reflog/<branch>/<ts>: the branch is all but the last segment.
+                // intents/<branch>/<id>.json, reflog/<branch>/<ts> and drafts/<branch>/<id>: the
+                // branch is all but the last segment.
                 _ => rest
                     .rsplit_once('/')
                     .map(|(b, _)| b.to_string())
@@ -274,8 +278,9 @@ impl Policy {
 
     /// A Google Cloud Storage Credential Access Boundary giving `id` exactly what this policy
     /// allows in the repository at `gs://<bucket>/<prefix>`: read (with listing), create-only
-    /// content, full access to the refs/intents/reflog of branches it may write (minus more
-    /// specific protected ones), delete for gc. At most four rules (GCS allows ten).
+    /// content, full access to the refs/intents/reflog/drafts of branches it may write (minus more
+    /// specific protected ones), delete for gc. Errors when a prefix cannot be that narrow (see
+    /// `docs/protecting-branches.md`) or the rules do not fit GCS's limits.
     pub fn gcs_boundary(&self, id: &Identity, bucket: &str, prefix: &str) -> Result<Value> {
         let prefix = prefix.trim_matches('/');
         let base = if prefix.is_empty() {
@@ -322,7 +327,61 @@ impl Policy {
                         excluded.push((olit.to_string(), !other.ends_with('*')));
                     }
                 }
-                for kind in ["refs/", "intents/", "reflog/"] {
+                // An exact pattern's intents, reflog and drafts are granted by the prefix
+                // `<kind><b>/`, which also covers every sub-branch `<b>/…`: leave out the
+                // sub-branches other rules give to others. A condition cannot say "no further
+                // `/`", so when the rule for an arbitrary `<b>/…` is not the caller's, no
+                // token can be this narrow.
+                // Likewise a pattern ending in `/` (`main/*`) is granted by `<kind>main/`, which
+                // also covers `main`'s own intents, reflog and drafts (`<kind>main/<id>`).
+                if let Some(parent) = lit.strip_suffix('/').filter(|_| !exact)
+                    && let Some((other, o)) = self.rule_for(parent)
+                    && !o.writers.is_empty()
+                    && !id.is_any(&o.writers)
+                {
+                    bail!(
+                        "{} writes {glob:?} but not {parent:?} (rule {other:?}): a GCS access boundary cannot grant {glob:?}'s intents, reflog and drafts without {parent:?}'s; let {} write {parent:?} too, or use pail serve",
+                        id.principal,
+                        id.principal
+                    );
+                }
+                let mut sub_excluded = vec![];
+                if exact {
+                    let sub = format!("{lit}/");
+                    for (other, o) in &self.branches {
+                        let olit = other.trim_end_matches('*');
+                        if !olit.starts_with(&sub) || id.is_any(&o.writers) {
+                            continue;
+                        }
+                        if olit == sub {
+                            bail!(
+                                "{} writes {glob:?} but not {other:?}: a GCS access boundary cannot grant {glob:?}'s intents, reflog and drafts without its sub-branches'; let {} write {other:?} too, or use pail serve",
+                                id.principal,
+                                id.principal
+                            );
+                        }
+                        sub_excluded.push((olit.to_string(), !other.ends_with('*')));
+                    }
+                    let fallback = self
+                        .branches
+                        .iter()
+                        .filter(|(g, _)| {
+                            g.strip_suffix('*')
+                                .is_some_and(|l| sub.starts_with(l) && l != sub)
+                        })
+                        .max_by_key(|(g, _)| g.len());
+                    if let Some((other, o)) = fallback
+                        && !o.writers.is_empty()
+                        && !id.is_any(&o.writers)
+                    {
+                        bail!(
+                            "{} writes {glob:?}, but {other:?} gives its other sub-branches to others: a GCS access boundary cannot grant {glob:?}'s intents, reflog and drafts without theirs; add a rule \"{lit}/*\" that {} may write, or use pail serve",
+                            id.principal,
+                            id.principal
+                        );
+                    }
+                }
+                for kind in BRANCH_KINDS {
                     let mut cond = if exact && kind == "refs/" {
                         format!("resource.name == '{base}refs/{lit}'")
                     } else if exact {
@@ -330,7 +389,12 @@ impl Policy {
                     } else {
                         format!("resource.name.startsWith('{base}{kind}{lit}')")
                     };
-                    for (olit, oexact) in &excluded {
+                    let excluded = if exact && kind != "refs/" {
+                        &sub_excluded
+                    } else {
+                        &excluded
+                    };
+                    for (olit, oexact) in excluded {
                         let ex = if *oexact && kind == "refs/" {
                             format!("resource.name == '{base}refs/{olit}'")
                         } else if *oexact {
@@ -472,6 +536,11 @@ mod tests {
                 && w(&alice, "refs/alice/wip")
         );
         assert!(w(&alice, "commits/abc") && w(&alice, "packs/x.pack"));
+        assert!(
+            !w(&alice, "drafts/main/w1") && w(&lander, "drafts/main/w1"),
+            "a draft of a branch is its writers'"
+        );
+        assert!(w(&alice, "drafts/pr/a/b/w1") && !w(&alice, "drafts/release/2026/w1"));
         assert!(!p.decide(&alice, Op::Delete, "packs/x.pack").allow);
         assert!(!p.decide(&lander, Op::Delete, "packs/x.pack").allow);
         assert!(
@@ -495,6 +564,226 @@ mod tests {
             "unnamed branches are writable by nobody"
         );
         assert!(Policy::parse(br#"{"version":1,"branches":{"a*b":{"writers":["*"]}}}"#).is_err());
+    }
+
+    /// Sub-branches an exact pattern's prefix would cover are left out of its grant, and a
+    /// policy a prefix cannot encode is refused with what to change.
+    #[test]
+    fn an_exact_pattern_does_not_grant_others_sub_branches() {
+        let p = Policy::parse(
+            br#"{"version":1,"branches":{"main":{"writers":["bob"]},"main/x":{"writers":["alice"]},"*":{"writers":["*"]}}}"#,
+        )
+        .unwrap();
+        let b = p
+            .gcs_boundary(&Identity::new("bob", &[]), "bkt", "app")
+            .unwrap()
+            .to_string();
+        let base = "projects/_/buckets/bkt/objects/app/";
+        assert!(b.contains(&format!(
+            "resource.name.startsWith('{base}drafts/main/') && !(resource.name.startsWith('{base}drafts/main/x/'))"
+        )));
+        assert!(b.contains(&format!("resource.name == '{base}refs/main'")));
+        // main/<anything else> is everyone's under `*`, so bob's grant may cover it; under a
+        // `*` that is not bob's, it may not, and no prefix says "main but not main/…".
+        let p = Policy::parse(
+            br#"{"version":1,"branches":{"main":{"writers":["bob"]},"*":{"writers":["group:eng"]}}}"#,
+        )
+        .unwrap();
+        let e = p
+            .gcs_boundary(&Identity::new("bob", &[]), "bkt", "app")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(r#"add a rule "main/*" that bob may write"#),
+            "{e}"
+        );
+        // `main/*`'s prefix covers main's own objects.
+        let p = Policy::parse(
+            br#"{"version":1,"branches":{"main":{"writers":["bob"]},"main/*":{"writers":["alice"]}}}"#,
+        )
+        .unwrap();
+        let e = p
+            .gcs_boundary(&Identity::new("alice", &[]), "bkt", "app")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(r#"let alice write "main" too"#), "{e}");
+    }
+
+    /// Evaluates a boundary condition as GCS would, for the subset `gcs_boundary` writes:
+    /// `||`, `&&`, `!`, parentheses, `resource.name.startsWith('…')` and `resource.name == '…'`.
+    /// Anything else (the listing attribute) is false.
+    fn holds(expr: &str, name: &str) -> bool {
+        fn or(s: &mut &str, name: &str) -> bool {
+            let mut v = and(s, name);
+            while let Some(rest) = s.trim_start().strip_prefix("||") {
+                *s = rest;
+                v |= and(s, name);
+            }
+            v
+        }
+        fn and(s: &mut &str, name: &str) -> bool {
+            let mut v = unary(s, name);
+            while let Some(rest) = s.trim_start().strip_prefix("&&") {
+                *s = rest;
+                v &= unary(s, name);
+            }
+            v
+        }
+        fn quoted(s: &mut &str) -> String {
+            let (lit, rest) = s.split_once('\'').unwrap();
+            *s = rest;
+            lit.to_string()
+        }
+        fn unary(s: &mut &str, name: &str) -> bool {
+            *s = s.trim_start();
+            if let Some(rest) = s.strip_prefix('!') {
+                *s = rest;
+                return !unary(s, name);
+            }
+            if let Some(rest) = s.strip_prefix('(') {
+                *s = rest;
+                let v = or(s, name);
+                *s = s.trim_start().strip_prefix(')').unwrap();
+                return v;
+            }
+            if let Some(rest) = s.strip_prefix("resource.name.startsWith('") {
+                *s = rest;
+                let p = quoted(s);
+                *s = s.strip_prefix(')').unwrap();
+                return name.starts_with(&p);
+            }
+            if let Some(rest) = s.strip_prefix("resource.name == '") {
+                *s = rest;
+                return name == quoted(s);
+            }
+            // api.getAttribute('…', '').startsWith('…'): skip to the end of the call.
+            let end = s.find(")').startsWith('").unwrap();
+            *s = &s[end + 2..];
+            *s = s.strip_prefix(".startsWith('").unwrap();
+            quoted(s);
+            *s = s.strip_prefix(')').unwrap();
+            false
+        }
+        let mut s = expr;
+        let v = or(&mut s, name);
+        assert!(s.trim().is_empty(), "unparsed: {s:?} in {expr}");
+        v
+    }
+
+    /// Across every policy over a few overlapping patterns, a token never lets its holder
+    /// write a branch object (ref, intent, reflog entry, draft) of someone else's branch that
+    /// `decide` refuses them.
+    #[test]
+    fn a_token_never_writes_a_branch_object_decide_refuses() {
+        let patterns = [
+            "main",
+            "main/x",
+            "main/*",
+            "m*",
+            "*",
+            "release/*",
+            "release/x",
+        ];
+        let branches = [
+            "main",
+            "main/x",
+            "main/x/y",
+            "main/y",
+            "main/y/z",
+            "m",
+            "mx",
+            "release",
+            "release/x",
+            "release/x/y",
+            "release/y",
+        ];
+        let callers = [Identity::new("alice", &[]), Identity::new("bob", &[])];
+        let base = "projects/_/buckets/b/objects/r/";
+        let (mut minted, mut refused) = (0, 0);
+        for choice in 0..4usize.pow(patterns.len() as u32) {
+            // Each pattern: absent, alice's, bob's, or both's.
+            let mut branches_rules = BTreeMap::new();
+            let mut c = choice;
+            for p in patterns {
+                let writers = match c % 4 {
+                    0 => None,
+                    1 => Some(vec!["alice".to_string()]),
+                    2 => Some(vec!["bob".to_string()]),
+                    _ => Some(vec!["alice".to_string(), "bob".to_string()]),
+                };
+                c /= 4;
+                if let Some(writers) = writers {
+                    branches_rules.insert(
+                        p.to_string(),
+                        BranchRule {
+                            writers,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            let p = Policy {
+                version: 1,
+                readers: everyone(),
+                admins: vec![],
+                gc: vec![],
+                branches: branches_rules,
+            };
+            for id in &callers {
+                let b = match p.gcs_boundary(id, "b", "r") {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let e = e.to_string();
+                        assert!(
+                            e.contains("cannot grant") || e.contains("may not access"),
+                            "{e}"
+                        );
+                        refused += 1;
+                        continue;
+                    }
+                };
+                minted += 1;
+                let writes: Vec<String> = b["accessBoundary"]["accessBoundaryRules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["availablePermissions"][0] != "inRole:roles/storage.objectViewer")
+                    .map(|r| {
+                        r["availabilityCondition"]["expression"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect();
+                for branch in branches {
+                    for kind in BRANCH_KINDS {
+                        let key = if kind == "refs/" {
+                            format!("refs/{branch}")
+                        } else {
+                            format!("{kind}{branch}/w1")
+                        };
+                        let name = format!("{base}{key}");
+                        // A branch nobody may write has nobody to mislead: no one publishes,
+                        // combines or reads a reflog of it as theirs.
+                        let someones = callers.iter().any(|o| p.decide(o, Op::Write, &key).allow);
+                        if someones && writes.iter().any(|e| holds(e, &name)) {
+                            assert!(
+                                p.decide(id, Op::Write, &key).allow,
+                                "{}'s token writes {key}, which decide refuses, under {:?}",
+                                id.principal,
+                                p.branches
+                                    .iter()
+                                    .map(|(g, r)| (g, &r.writers))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Refusals are the policies a prefix cannot encode (a caller sharing `main` and
+        // `main/*` with someone else), or callers who may not even read.
+        assert!(minted > 10_000, "minted {minted}, refused {refused}");
     }
 
     #[test]
@@ -534,11 +823,16 @@ mod tests {
             "!(resource.name.startsWith('{base}intents/main/'))"
         )));
         assert!(refs.contains(&format!("!(resource.name == '{base}refs/_policy')")));
+        assert!(refs.contains(&format!("resource.name.startsWith('{base}drafts/')")));
+        assert!(refs.contains(&format!(
+            "!(resource.name.startsWith('{base}drafts/main/'))"
+        )));
         let lander = p
             .gcs_boundary(&Identity::new("lander", &[]), "bkt", "team/app")
             .unwrap();
         let expr = lander["accessBoundary"]["accessBoundaryRules"].to_string();
         assert!(expr.contains(&format!("resource.name == '{base}refs/main'")));
+        assert!(expr.contains(&format!("resource.name.startsWith('{base}drafts/main/')")));
         assert!(
             p.gcs_boundary(&Identity::new("user:mallory", &[]), "bkt", "x")
                 .is_ok(),

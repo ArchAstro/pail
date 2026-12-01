@@ -44,6 +44,7 @@ var Retrieve = []string{
 	"name:CASE_SENSITIVE",
 	"name:CLOSED_READERS",
 	"name:CONTENT",
+	"name:DRAFTS",
 	"name:Delete",
 	"name:Denied",
 	"name:EMPTY",

@@ -99,9 +99,9 @@ marks it published; a publish that dies part-way is finished by the next one, an
 lands at most once. A conflict opens the draft again: fix the files, `rebase`, publish. An
 edit after a publish starts a new draft under the same id. gc keeps what an open or sealed
 draft names. The protocol is modelled and checked in `verify/drafts/` (see
-`verify/README.md`, which also lists what is not covered yet). Drafts are not yet in branch
-policy, so `pail serve` and the ArchDev gateway refuse draft writes: use them with direct
-store access for now.
+`verify/README.md`, which also lists what is not covered yet). Under a branch policy a draft
+of a branch is its writers': who may write `<branch>` may edit, publish, rebase and discard
+its drafts, and readers read them.
 
 ## Configuration
 
