@@ -1,0 +1,135 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// A file:// URL names the directory as written, percent escapes and all, as the Rust pail
+// takes it: file:///x/my%20repo is the directory "my%20repo".
+func TestFileURLsKeepTheirEscapes(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(context.Background(), "file://"+dir+"/my%20repo", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(context.Background(), "HEAD", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "my%20repo", "HEAD")); err != nil {
+		t.Fatalf("wrote elsewhere: %v", err)
+	}
+}
+
+func TestCloudPrefixesArePlain(t *testing.T) {
+	if _, err := Open(context.Background(), "gs://b/my%20repo", Options{GCSBaseURL: "http://127.0.0.1:1"}); err == nil {
+		t.Fatal("a prefix object_store would escape differently was accepted")
+	}
+}
+
+// object_store stages a local write at <name>#<digits>; listings leave those out.
+func TestFileListingsSkipObjectStoreStagingFiles(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(context.Background(), "file://"+dir, Options{})
+	os.MkdirAll(filepath.Join(dir, "packs"), 0o755)
+	for _, n := range []string{"bb.pack#7", "a#b", "cc.pack"} {
+		os.WriteFile(filepath.Join(dir, "packs", n), []byte("x"), 0o644)
+	}
+	got, err := s.List(context.Background(), "packs/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for _, o := range got {
+		keys = append(keys, o.Key)
+	}
+	if strings.Join(keys, " ") != "packs/a#b packs/cc.pack" {
+		t.Fatalf("listed %v", keys)
+	}
+}
+
+func TestGetOptMaxRefusesLargeObjects(t *testing.T) {
+	s := New(NewMemory(), "", "memory://")
+	s.Put(context.Background(), "k", make([]byte, 100))
+	if _, _, _, err := s.GetOptMax(context.Background(), "k", 99); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("%v", err)
+	}
+	if d, _, ok, err := s.GetOptMax(context.Background(), "k", 100); err != nil || !ok || len(d) != 100 {
+		t.Fatalf("%v", err)
+	}
+}
+
+// rotating hands out OLD until invalidated, then NEW.
+type rotating struct {
+	mu  sync.Mutex
+	key string
+}
+
+func (r *rotating) Credential(context.Context) (Credential, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return Credential{AWS: &AWSKeys{AccessKeyID: r.key, SecretAccessKey: "s"}}, nil
+}
+
+func (r *rotating) Invalidate() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.key = "NEWKEY"
+	return true
+}
+
+// After S3 refuses a credential, the retry carries the one the source gives next.
+func TestS3RetriesWithTheNewCredential(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("Authorization"))
+		mu.Unlock()
+		if strings.Contains(r.Header.Get("Authorization"), "Credential=OLDKEY/") {
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`<Error><Code>ExpiredToken</Code><Message>expired</Message></Error>`))
+			return
+		}
+		w.Write([]byte("body"))
+	}))
+	defer srv.Close()
+	t.Setenv("AWS_ENDPOINT", srv.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	s, err := Open(context.Background(), "s3://bucket/p", Options{Credentials: &rotating{key: "OLDKEY"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := s.Get(context.Background(), "k")
+	if err != nil || string(data) != "body" {
+		t.Fatalf("get: %q %v (requests: %v)", data, err, seen)
+	}
+	if len(seen) != 2 || !strings.Contains(seen[1], "Credential=NEWKEY/") {
+		t.Fatalf("requests: %v", seen)
+	}
+}
+
+// Some S3 APIs answer a create-only write of an existing object with 304: it exists.
+func TestS3NotModifiedOnCreateMeansItExists(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer srv.Close()
+	t.Setenv("AWS_ENDPOINT", srv.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	s, err := Open(context.Background(), "s3://bucket/p", Options{Credentials: Static{AWS: &AWSKeys{AccessKeyID: "a", SecretAccessKey: "b"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := s.PutNew(context.Background(), "commits/x", []byte("x"))
+	if err != nil || created {
+		t.Fatalf("created=%v %v", created, err)
+	}
+}

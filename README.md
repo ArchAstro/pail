@@ -103,6 +103,14 @@ draft names. The protocol is modelled and checked in `verify/drafts/` (see
 of a branch is its writers': who may write `<branch>` may edit, publish, rebase and discard
 its drafts, and readers read them.
 
+### Go library
+
+`go/` (module `github.com/ArchAstro/pail/go`) reads and writes the same bucket from Go, for
+services that cannot link Rust. It has the store (`gs://`, `s3://`, `file://`, `memory://`,
+with the same conditional writes), the object formats, reads of refs, commits, trees and
+files, and branch policy. Commits, rewrites and drafts are not ported yet. See
+[go/README.md](go/README.md).
+
 ## Configuration
 
 Git's format and layering: `~/.config/pail/config` (global; `PAIL_CONFIG_GLOBAL` moves it),
@@ -662,7 +670,7 @@ Publishing is also modelled in Quint ([verify/](verify/README.md)): the model's 
 checked over random interleavings of writers and lost CAS replies, and `tests/refinement.rs`
 runs real clients through the model's scenarios one store request at a time. Store backends
 and branch policy are checked against their models the same way (`tests/store_refinement.rs`,
-`tests/policy_refinement.rs`).
+`tests/policy_refinement.rs`), and so are the Go library's (`go/store`, `go/policy`).
 
 ## License
 

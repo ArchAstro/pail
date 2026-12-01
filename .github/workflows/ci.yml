@@ -88,6 +88,44 @@ jobs:
         env:
           PAIL_TEST_STORES: gs://pail/ci
           PAIL_GCS_BASE_URL: http://127.0.0.1:19002
+  go:
+    # The Go library (go/): every store backend against the store model (memory, file, the
+    # GCS emulator, S3 on moto), branch policy against the policy model, and the Rust/Go
+    # round trips through one bucket, with the pail binary built from this commit.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release --bin pail --bin pail-gcs-emulator
+        working-directory: .
+      - run: pip install 'moto[server]==5.2.4'
+      - name: Start moto
+        run: |
+          moto_server -p 19001 > moto.log 2>&1 &
+          for i in $(seq 1 30); do curl -s -o /dev/null localhost:19001 && break; sleep 1; done
+          curl -sf -X PUT localhost:19001/pail
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+        env:
+          PAIL_BIN: ${{ github.workspace }}/target/release/pail
+          PAIL_GCS_EMULATOR: ${{ github.workspace }}/target/release/pail-gcs-emulator
+          PAIL_TEST_STORES: s3://pail/ci-go
+          AWS_ENDPOINT: http://localhost:19001
+          AWS_ACCESS_KEY_ID: x
+          AWS_SECRET_ACCESS_KEY: x
+          AWS_REGION: us-east-1
   actions:
     # pail-actions (actions/): plans every workflow of the compatibility corpus against its
     # fixture. Tests that need docker or a pail binary skip themselves here.
