@@ -717,6 +717,22 @@ async fn leave_intent(repo: &Repo, branch: &str, base: Option<Hash>, delta: &Del
     key
 }
 
+/// Nobody can land the intents of a branch that does not exist, so they do not keep it from
+/// being created again.
+#[tokio::test]
+async fn a_leftover_intent_does_not_block_creating_a_branch() {
+    let (_d, repo) = temp_repo();
+    let d = put_files(&repo, &[("a.txt", "a")]).await;
+    let c = repo
+        .commit(req("topic", None, d.clone(), "a"))
+        .await
+        .unwrap();
+    leave_intent(&repo, "topic", Some(c.commit), &d).await;
+    repo.delete_branch("topic").await.unwrap();
+    let again = repo.commit(req("topic", None, d, "again")).await.unwrap();
+    assert_eq!(again.attempts, 1);
+}
+
 /// `intents/main/` also lists the intents of `main/sub`, which are not pending on `main`.
 #[tokio::test]
 async fn intents_of_a_branch_below_do_not_count() {

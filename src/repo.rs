@@ -2194,8 +2194,12 @@ impl Repo {
                 .map(|(r, _)| r.recent.as_slice())
                 .unwrap_or(&[]);
             // A commit onto its base only never combines: it swaps from the head it read
-            // (a pending intent lands later, on top).
-            if !exact_base && !pending_intents(&req.branch, recent_now, listed).is_empty() {
+            // (a pending intent lands later, on top). Nor does one that creates the branch: the
+            // intents are a deleted branch's, and nobody can land them on no head.
+            if !exact_base
+                && head.is_some()
+                && !pending_intents(&req.branch, recent_now, listed).is_empty()
+            {
                 pages_written += written.pages;
                 if checked.is_none() {
                     if let Some(check) = check {
