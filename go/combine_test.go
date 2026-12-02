@@ -145,6 +145,29 @@ func TestIntentLandedByAnotherWriter(t *testing.T) {
 	b.wantEmpty(t, "intents/", "locks/")
 }
 
+// A batch moves a rewritten branch forward and keeps its lineage, which is how others learn
+// of the rewrite.
+func TestCombineKeepsTheLineage(t *testing.T) {
+	b := newTestBucket(t)
+	base := mustCommit(t, b.repo(nil), "main", Hash{}, nil)
+	b.rewriteAway(t, mustCommit(t, b.repo(nil), "main", base, edit("a", "a")))
+	rivals := 0
+	r := b.repo(losing(2, b.rival(t, &rivals)))
+
+	id := mustCommit(t, r, "main", base, edit("mine", "mine"))
+
+	ref, _, _, err := r.ReadRef(t.Context(), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Commit != id || len(ref.Recent) != 1 {
+		t.Fatalf("main is at %s with recent %v, want a batch of %s", ref.Commit.Short(), ref.Recent, id.Short())
+	}
+	if ref.Epoch != 1 || ref.Rewrite == nil || *ref.Rewrite != "rw1" {
+		t.Errorf("lineage %+v after the batch, want epoch 1 by rw1", ref.Lineage)
+	}
+}
+
 // An intent whose path changed since its base is not landed; its writer gets the conflict
 // and withdraws it.
 func TestCombineSkipsConflicts(t *testing.T) {
@@ -245,6 +268,46 @@ func (b *testBucket) rewriteAway(t *testing.T, tip Hash) {
 	next := RefValue{Commit: *c.Parent, Recent: ref.Recent, Lineage: Lineage{Epoch: ref.Epoch + 1, Rewrite: &id}}
 	if _, ok, err := r.Store.Cas(t.Context(), RefKey("main"), next.Encode(), &v); err != nil || !ok {
 		t.Fatalf("rewrite: %v %v", ok, err)
+	}
+}
+
+// A rewrite from before an attempt says nothing about it. Here one took the very commit (same
+// parent, change and dates) off the branch that the writer then makes again: after a swap that
+// never arrived, the old record must not pass for it.
+func TestUnansweredSwapIgnoresOlderRewrites(t *testing.T) {
+	for _, rewrittenSince := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rewritten since: %v", rewrittenSince), func(t *testing.T) {
+			b := newTestBucket(t)
+			base := mustCommit(t, b.repo(nil), "main", Hash{}, nil)
+			base = mustCommit(t, b.repo(nil), "main", base, edit("a", "a"))
+			before := mustCommit(t, b.repo(nil), "main", base, edit("mine", "mine"))
+			b.rewriteAway(t, before)
+			swaps := 0
+			r := b.repo(func(q request) error {
+				if q.done || !q.is("put", "refs/") {
+					return nil
+				}
+				if swaps++; swaps > 1 {
+					return nil
+				}
+				if rewrittenSince {
+					b.rewriteAway(t, base)
+				}
+				return errLost
+			})
+
+			id := mustCommit(t, r, "main", base, edit("mine", "mine"))
+
+			if swaps != 2 {
+				t.Errorf("%d swaps, want another after the one that never arrived", swaps)
+			}
+			if got := head(t, b.repo(nil), "main"); got != id {
+				t.Errorf("returned %s, but main is at %s", id.Short(), got.Short())
+			}
+			if !rewrittenSince && id != before {
+				t.Errorf("made %s, not %s again: the old record was never in question", id.Short(), before.Short())
+			}
+		})
 	}
 }
 
@@ -581,6 +644,65 @@ func TestSoftRelocations(t *testing.T) {
 	theirs, _ := r.Commit(t.Context(), *c.Parent)
 	if changes, err := theirs.ChangeList(); err != nil || len(changes) != 2 {
 		t.Errorf("the intent's commit lists %d changes (%v), want its 2 own: a move is none", len(changes), err)
+	}
+}
+
+// A soft relocation is dropped where another has moved the file since its base, in the head or
+// earlier in the same batch, though the content is the same.
+func TestSoftRelocationOfAMovedFile(t *testing.T) {
+	for _, oneBatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("one batch: %v", oneBatch), func(t *testing.T) {
+			b := newTestBucket(t)
+			r := b.repo(nil)
+			big := write(string(noise(5000, 1)))
+			base := mustCommit(t, r, "main", Hash{}, map[string]FileEdit{"big": big})
+			c, err := r.Commit(t.Context(), base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			was, _, err := r.Entry(t.Context(), c.Root, "big")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// relocate leaves an intent that packed big again, with a file of its own.
+			relocate := func(rank int, own string) Entry {
+				delta, uploads, _ := prepareFiles(map[string]FileEdit{own: write(string(noise(5000, uint64(rank+10)))), "big": big}, nil)
+				if err := together(t.Context(), r.storing(nil, uploads)...); err != nil {
+					t.Fatal(err)
+				}
+				putWithRelocs(t, r, &intent{
+					id: b.intentID(rank), base: base, fields: Commit{Message: own},
+					delta: map[string]*Entry{own: delta[own]}, relocs: []reloc{{from: was, to: *delta["big"]}},
+				})
+				return *delta["big"]
+			}
+
+			first := relocate(1, "one")
+			if !oneBatch {
+				mustCommit(t, r, "main", base, edit("x", "x"))
+			}
+			second := relocate(2, "two")
+			id := mustCommit(t, r, "main", base, edit("y", "y"))
+
+			if got := files(t, r, id); got["one"] == "" || got["two"] == "" {
+				t.Fatalf("files %v, want both intents landed", keys(got))
+			}
+			c, err = r.Commit(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := r.Entry(t.Context(), c.Root, "big")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sameEntry(first, second) || sameEntry(first, was) {
+				t.Fatal("the intents did not move big to packs of their own")
+			}
+			if !sameEntry(got, first) {
+				t.Errorf("big is in pack %s, want the first intent's, %s (the second's is %s)",
+					got.Loc.Pack.Short(), first.Loc.Pack.Short(), second.Loc.Pack.Short())
+			}
+		})
 	}
 }
 
