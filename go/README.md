@@ -1,10 +1,8 @@
 # pail for Go
 
-`github.com/ArchAstro/pail/go` reads and writes pail repositories from Go. It writes
-the formats the Rust pail writes, byte for byte where it matters (commit ids, page hashes,
-chunk boundaries), so a Go service and the `pail` CLI can read what the other wrote. Writing
-from Go to a bucket that Rust also writes or runs gc on is not safe yet: see "Not ported yet"
-below.
+`github.com/ArchAstro/pail/go` reads and writes pail repositories from Go. A Go service and
+the `pail` CLI can share one bucket: the library writes the formats the Rust pail writes,
+byte for byte where it matters (commit ids, page hashes, chunk boundaries).
 
 | Package | What it has |
 |---|---|
@@ -18,9 +16,12 @@ no changed path overlaps the commits in between, it replays the edits on the new
 otherwise it returns a `*ConflictError` (`errors.Is(err, pail.ErrConflict)`). `Init`,
 `CreateBranch`, `DeleteBranch` and `IsAncestor` cover the rest of a simple writer.
 
-Not ported yet: write leases and intents (so a Go writer must not share a bucket with a
-running Rust gc or with Rust writers that publish intents), rewrites, gc and drafts. The Go
-commit path is not checked against the Quint models yet.
+Go writers, Rust writers and `pail gc` can share a bucket. `CommitChanges` and `CreateBranch`
+hold a write lease, so gc deletes nothing they use, and wait up to `Repo.LeaseWait` for a gc
+that is already running (`ErrGCRunning`). Writers that contend for a branch publish intents,
+and whoever wins the next swap lands everyone's, in either language.
+
+Not ported yet: rewrites, landing stacks, gc and drafts.
 
 ```go
 repo, err := pail.Open(ctx, "gs://bucket/acme/app", store.Options{Credentials: creds})
@@ -44,6 +45,10 @@ do not trust.
   the same objects, versions and replies after every call. It runs memory and file stores
   always, `gs://` against `pail-gcs-emulator` (`PAIL_GCS_EMULATOR`), and any URLs in
   `PAIL_TEST_STORES` (CI: S3 on moto).
+- **Commits.** `pail_refinement_test.go` runs `CommitChanges` and `CreateBranch` through the
+  scenarios of `verify/scenarios.qnt`, one store request at a time, and compares the bucket
+  and every writer with the model after each step. The model plays what Go does not have (gc,
+  rewrites, landing); `verify/README.md` ("The Go writer") lists what that leaves unchecked.
 - **Branch policy.** `policy/policy_refinement_test.go` runs `Parse`, `Decide` and
   `RequestOp` through `verify/policy_scenarios.qnt`, as `tests/policy_refinement.rs` does
   for Rust.
@@ -51,7 +56,8 @@ do not trust.
   every kind of file and checks that Go reads each back and re-encodes every page and commit
   to the same hash; then Go writes a commit with packs, chunks and a change list and
   `pail cat`, `log` and `show` read it. `commit_test.go` has the CLI read, log, show and
-  clone a commit that `CommitChanges` wrote.
+  clone a commit that `CommitChanges` wrote. Go and Rust writers also commit to one branch at
+  once, and a Rust gc meets a live Go lease.
 
 The generated files (`*_gen_test.go`, `*-refinements.json`) come from `verify/`
 (`npm run compile`); do not edit them.

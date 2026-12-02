@@ -105,12 +105,11 @@ its drafts, and readers read them.
 
 ### Go library
 
-`go/` (module `github.com/ArchAstro/pail/go`) reads and writes the same formats from Go, for
+`go/` (module `github.com/ArchAstro/pail/go`) reads and writes the same bucket from Go, for
 services that cannot link Rust. It has the store (`gs://`, `s3://`, `file://`, `memory://`,
 with the same conditional writes), the object formats, reads of refs, commits, trees and
-files, simple commits, and branch policy. Write leases, intents, rewrites, gc and drafts are
-not ported yet, so do not write from Go to a bucket that Rust also writes or runs gc on. See
-[go/README.md](go/README.md).
+files, commits (with the same write leases and intents), and branch policy. Rewrites, gc and
+drafts are not ported yet. See [go/README.md](go/README.md).
 
 ## Configuration
 
@@ -671,7 +670,8 @@ Publishing is also modelled in Quint ([verify/](verify/README.md)): the model's 
 checked over random interleavings of writers and lost CAS replies, and `tests/refinement.rs`
 runs real clients through the model's scenarios one store request at a time. Store backends
 and branch policy are checked against their models the same way (`tests/store_refinement.rs`,
-`tests/policy_refinement.rs`), and so are the Go library's (`go/store`, `go/policy`).
+`tests/policy_refinement.rs`), and so are the Go library's
+(`go/store`, `go/policy`) and its commits (`go/pail_refinement_test.go`).
 
 ## License
 
