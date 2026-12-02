@@ -717,6 +717,42 @@ async fn leave_intent(repo: &Repo, branch: &str, base: Option<Hash>, delta: &Del
     key
 }
 
+/// A writer whose combining fails withdraws its intent before its lease goes: after that
+/// nothing keeps what the intent names from gc, and its caller was told that it failed.
+#[tokio::test]
+async fn a_failed_round_withdraws_its_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    let url = format!("file://{}", bucket.display());
+    let repo = Repo::with_store(Store::open(&url).unwrap(), None);
+    let d0 = put_files(&repo, &[("seed.txt", "s")]).await;
+    let c0 = repo.commit(req("main", None, d0, "init")).await.unwrap();
+    // An older intent makes the writer join, and wait for that intent's writer to combine.
+    let older = leave_intent(&repo, "main", None, &Delta::new()).await;
+    let d = put_files(&repo, &[("mine.txt", "m")]).await;
+    let observer = Store::open(&url).unwrap();
+    let (result, ()) = tokio::join!(
+        repo.commit(req("main", Some(c0.commit), d, "mine")),
+        async {
+            while observer.list("intents/").await.unwrap().len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Its next poll fails.
+            std::fs::write(bucket.join("refs/main"), "not a ref").unwrap();
+        }
+    );
+    let err = result.unwrap_err();
+    assert!(format!("{err:#}").contains("corrupt ref"), "{err:#}");
+    let left: Vec<String> = observer
+        .list("intents/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(left, [older], "only its own intent is gone");
+}
+
 /// Nobody can land the intents of a branch that does not exist, so they do not keep it from
 /// being created again.
 #[tokio::test]
