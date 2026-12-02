@@ -35,9 +35,11 @@ pail.qnt      the steps as actions, any interleaving (`step`), the properties
 ```text
 pail.qnt ──quint run──▶ properties hold in every simulated interleaving
      │
-scenarios.qnt ──compile──▶ quint-refinements.json + tests/refinement/generated.rs
+scenarios.qnt ──compile──▶ quint-refinements.json + tests/refinement/generated.rs (Rust)
+              └─compile──▶ ../go/pail-refinements.json + pail_refinement_gen_test.go (Go)
                                    │
 tests/refinement.rs ── real commit, rewrite_ref, land_stack and gc, gated store ──▶ same state after every step
+../go/pail_refinement_test.go ── real Go commit and create branch, gated store, the model playing the rest ──▶ the same
 
 store_scenarios.qnt ──compile──▶ store-refinements.json + tests/store_refinement/generated.rs (Rust)
                     └─compile──▶ ../go/store/store-refinements.json + store_refinement_gen_test.go (Go)
@@ -97,8 +99,8 @@ tests/drafts_refinement.rs ── the real draft::{Edit, Publish, Discard} and g
 | `actions/actions_scenarios.qnt` | `@conformance` runs: the interleavings the orchestrator and runner must follow (run by `quint test`; not yet compiled into a harness) |
 | `actions/actions_sim.qnt` | `actions.qnt` under random interleavings, with a ghost for the history properties |
 | `mutate_actions.sh` | Flips each design switch in a scratch copy and expects `actions_sim.qnt` to find a violation |
-| `quint-refinements.json`, `store-refinements.json`, `pr-refinements.json`, `../go/store/store-refinements.json`, `../go/policy/policy-refinements.json` | Generated scenario artifacts (do not edit) |
-| `../tests/*/generated.rs`, `../go/*/*_refinement_gen_test.go` | Generated Rust traits and Go interfaces (do not edit) |
+| `quint-refinements.json`, `store-refinements.json`, `pr-refinements.json`, `../go/pail-refinements.json` (the same bytes as `quint-refinements.json`: `go:embed` reads nothing outside its package), `../go/store/store-refinements.json`, `../go/policy/policy-refinements.json` | Generated scenario artifacts (do not edit) |
+| `../tests/*/generated.rs`, `../go/pail_refinement_gen_test.go`, `../go/*/*_refinement_gen_test.go` | Generated Rust traits and Go interfaces (do not edit) |
 | `events/events.qnt` | The `pail events` consumer: keys with versions, notifications that are lost, repeated and reordered, a cursor, crashes; the properties (`safety`) and the design switches (`RESCAN_ON_START`, `CURSOR_AFTER_EMIT`, `WRITE_AHEAD`, `RE_READ`, `SAFETY_POLL`, `DEDUPE`) |
 | `events/events_scenarios.qnt` | `@conformance` runs: the interleavings the watcher must follow |
 | `events/events_sim.qnt` | `events.qnt` under random interleavings, with a ghost for noPhantom, per-key order and cursorMonotone |
@@ -114,6 +116,7 @@ tests/drafts_refinement.rs ── the real draft::{Edit, Publish, Discard} and g
 | `../tests/refinement.rs` | `Repo::commit`, `Repo::rewrite_ref`, `Repo::land_stack`, `Repo::successor` and `gc` against `pail.qnt`: real actors over a shared in-memory bucket |
 | `../tests/store_refinement.rs` | Each `Store` backend against `store_spec.qnt` |
 | `../tests/policy_refinement.rs` | `Policy::parse`, `Policy::decide`, `policy::request_op` against `policy.qnt` |
+| `../go/pail_refinement_test.go` (and `_gate`, `_state`, `_standin`) | The Go `CommitChanges` and `CreateBranch` against `pail.qnt` (below, "The Go writer") |
 | `../go/store/store_refinement_test.go` | Each Go store backend (memory, file, GCS, S3) against `store_spec.qnt` |
 | `../go/policy/policy_refinement_test.go` | The Go `policy.Parse`, `Decide` and `RequestOp` against `policy.qnt` |
 | `../tests/pr_refinement.rs` | The real `extensions/pail-pr` against `pr.qnt`: processes whose `put` and `land` a shim (`tests/pr_refinement/shim.py`) holds |
@@ -130,6 +133,7 @@ npm run simulate:events && npm run witness:events && npm run mutate:events   # t
 npm run simulate:drafts && npm run witness:drafts && npm run mutate:drafts   # the same for drafts/
 npm run compile     # after editing any .qnt file
 cd .. && cargo test --release --test refinement --test store_refinement --test policy_refinement --test pr_refinement --test events_refinement
+(cd go && go test ./...)   # the Go library against pail.qnt, store_spec.qnt and policy.qnt
 # GCS runs in `cargo test` against the in-process emulator (src/gcs_emulator.rs); as a process:
 #   cargo run --release --bin pail-gcs-emulator 127.0.0.1:4443
 #   PAIL_TEST_STORES=gs://bucket/prefix PAIL_GCS_BASE_URL=http://127.0.0.1:4443 cargo test ...
@@ -485,6 +489,89 @@ records and young objects; each writer's phase, attempt, last read, combining ro
 rewrite and outcome; the collector's
 phase, marks and doomed objects. Deleted
 objects map to `store.qnt` tombstones.
+
+## The Go writer (`../go/pail_refinement_test.go`)
+
+The Go library commits and creates branches, and does nothing else of `pail.qnt`: no gc, no
+rewrite, no landing of a stack, no commit that moves files between packs (repack and soft
+relocations) and none from a known head. Its harness runs the same 85 scenarios from the same
+artifact. A client is a real `Repo` in `CommitChanges` or `CreateBranch`, behind a gate as in
+the table above, as long as Go implements its steps. From a client's first other step
+(`beginRewrite`, `beginReset`, `beginUndo`, `beginRebase`, `beginLand`, `locate`, `beginKnown`,
+`beginSoft`, or a `begin` that writes a big file with the content it has) the model plays that
+client, and it always plays gc: the harness evaluates the action's next state from the artifact
+and makes the same writes and deletes in the real bucket, in pail's formats, which Go's
+clients then read. A played client's own state is the model's by construction, so its steps
+check only that the harness wrote what the model says. A step of Go's clients is checked whole.
+
+Every scenario runs. What each checks of Go:
+
+- Every client is Go's (34; gc, where there is one, is played):
+  `disjointReplayRun`, `overlapConflictRun`, `timeoutAppliedRun`, `timeoutDroppedRun`,
+  `timeoutLandedUnderRun`, `gcCollectsAnAbandonedCommitRun`,
+  `gcWaitsForAWriterReusingAnOldPageRun`, `writerWaitsForGcRun`, `combineAloneRun`,
+  `joinedBatchRun`, `conflictSkippedRun`, `batchSwapLostRun`, `expiredLeaseIsIgnoredRun`,
+  `staleWriterRefusesSwapRun`, `leaseCountsFromItsPutRun`, `swapAtTheEdgeOfTheMarginRun`,
+  `refreshCountsFromItsSendRun`, `staleGcRefusesToDeleteRun`, `gcLeaseCountsFromItsWriteRun`,
+  `lateRefreshDoesNotReviveRun`, `staleCombinerRefusesRun`, `gcSparesAYoungPackRun`,
+  `staleGcRefusesToDeletePackRun`, `chunksAreSharedRun`, `gcSparesAYoungChunkRun`,
+  `gcKeepsASharedChunkRun`, `gcWaitsForAWriterReusingAnOldChunkRun`,
+  `staleGcRefusesToDeleteChunkRun`, `reuseNamesTheBasePackRun`, `reuseSurvivesAReplayRun`,
+  `reuseThroughCombiningRun`, `staleBranchCreateRefusesRun`, `branchCreateAtTheEdgeRun`,
+  `createBranchLostReplyRun`.
+- The model plays a client, and Go's clients act on what it left (18):
+  `rewordCarriesRun`, `rewordAfterLostSwapRun`, `gcKeepsRewrittenHistoryRun`,
+  `undoCarriesRun`, `resetAfterLostSwapRun`, `resetCarriesRun`, `resetConflictRun`,
+  `landTwiceRun`, `rebaseDropParentRun`, `locateAfterDropRun`, `locateThroughUndoRun`,
+  `locateThroughRewordsRun`, `knownHeadAfterRewriteRun`, `repackRacesStaleWriterRun`,
+  `repackRacesChangedPathRun`, `carryKeepsPacksRun`, `softDroppedWhenHeadChangedRun`,
+  `softDroppedInCombineRun`.
+- Go's clients only make the commits or the branch that the model's clients then act on
+  (33). What the scenario is about is **not** checked in Go:
+  `rewriteMovedRun`, `rewriteLostThenRewrittenRun`, `rewriteSwapDroppedRun`,
+  `rewordKeepsRecentRun`, `undoTwiceRun`, `landAfterResetRun`, `landFastForwardRun`,
+  `landAfterRewordRun`, `landConflictRun`, `landAfterResetDropRun`, `rebaseDropTipRun`,
+  `rebaseReorderRun`, `rebaseConflictRun`, `rebaseEmptyRun`, `knownHeadRun`,
+  `knownHeadStaleRun`, `knownHeadAfterCombineRun`, `locateThroughReorderRun`,
+  `rebaseSquashRun`, `rebaseSquashUnderRun`, `rebaseSquashConflictRun`,
+  `rebaseSquashOverwritesRun`, `rebaseSquashEmptyRun`, `staleRewriterRefusesRun`,
+  `staleLanderRefusesRun`, `repackKeepsContentRun`, `gcWaitsForARepackReusingAnOldPackRun`,
+  `rebaseReorderKeepsPacksRun`, `rebaseSquashKeepsPacksRun`, `rebaseSquashLaterPackWinsRun`,
+  `landCopyKeepsPacksRun`, `softKeptRun`, `softDroppedWhenHeadRelocatedRun`.
+
+The last two lists are in the test, with the clients played (`playedThenGo`, `goThenPlayed`).
+It fails if a scenario differs from them, so a new one that needs a played client needs its
+entry.
+
+After every step the whole state is compared, as in Rust: the bucket, the clients, `timing`,
+`now` and `history`. The snapshot must also equal the model's next state with nothing filled
+in: the binding takes a record field that the snapshot lacks from the model. The differences
+from the Rust harness:
+
+- `collector`, and a client's `rw`, `ld`, `located`, `found` and `foundAt`, are the model's: Go
+  has no code for them.
+- `Client.known`: Go returns the commit and no known head. The harness checks that the commit
+  returned is the writer's own change, and derives the head from the ref as the writer last
+  read or won it, where Rust compares the `KnownHead` returned.
+- The packs of a Rust writer carry a decoy blob that tells them from another's with the same
+  contents. A Go writer's cannot (its edits are whole files), so one that stores a pack that
+  is another's already fails the step. No scenario has one: it is how a writer that does not
+  reuse what its base has shows.
+- It checks more of the objects: an entry's range must be that blob in the pack it names, a
+  ref's `root` and `generation` those of its commit, a commit's generation the number below it.
+
+What no scenario makes a Go writer do, though `lease_test.go` and `combine_test.go` do: get the
+reply to a refresh after its lease went stale, meet a gc lease of exactly `TTL`, commit or
+combine on a ref that has landed intents (carrying `recent` on), recheck an unanswered swap
+after a second rewrite, find its lease stale again at the next poll, and combine an intent
+that has relocations or whose objects are gone. `crash`, `giveUp` and combining though not the
+oldest are in no scenario. One thing differs on purpose: where a pending intent's base is gone,
+`gatherNext` fails the round and Go skips the intent (its writer is dead). No scenario has that
+either.
+
+Nothing in Go tests a refresh that gets no reply (it must not count), a batch landing on a
+rewritten branch (it must keep the lineage), a recheck that meets a rewrite older than the
+commit's attempt, or a relocation of a file that the head has in another pack by then.
 
 ## What it found
 
