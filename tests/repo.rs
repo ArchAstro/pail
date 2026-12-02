@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use pail::hash::Hash;
-use pail::manifest::{Entry, Kind, Loc};
+use pail::manifest::{Entry, Kind, Loc, Page, encode_page};
 use pail::repo::{CommitOptions, CommitRequest, ConflictError, Delta, FileInput, KnownHead, Repo};
 use pail::store::Store;
 use rand::rngs::StdRng;
@@ -692,6 +692,44 @@ async fn combining_never_lands_a_conflicting_intent() {
         repo.store.list("intents/").await.unwrap().is_empty(),
         "intents left behind"
     );
+}
+
+/// Leave `delta` on `base` as a writer that died while combining does: an intent on `branch`
+/// that nobody withdraws. Returns its key.
+async fn leave_intent(repo: &Repo, branch: &str, base: Option<Hash>, delta: &Delta) -> String {
+    let made = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let id = format!("{:020}-deadbeef", made.as_nanos());
+    let puts = encode_page(&Page::Leaf(delta.values().flatten().cloned().collect()));
+    let intent = serde_json::json!({
+        "id": id, "base": base, "puts": hex::encode(puts), "deletes": [],
+        "fields": {
+            "author": "D", "author_date": "0 +0000", "committer": "D", "committer_date": "0 +0000",
+            "message": "left behind", "meta": {},
+        },
+    });
+    let key = format!("intents/{branch}/{id}.json");
+    repo.store
+        .put(&key, Bytes::from(intent.to_string()))
+        .await
+        .unwrap();
+    key
+}
+
+/// `intents/main/` also lists the intents of `main/sub`, which are not pending on `main`.
+#[tokio::test]
+async fn intents_of_a_branch_below_do_not_count() {
+    let (_d, repo) = temp_repo();
+    let d = put_files(&repo, &[("a.txt", "a")]).await;
+    let c = repo.commit(req("main", None, d, "a")).await.unwrap();
+    let d = put_files(&repo, &[("b.txt", "b")]).await;
+    leave_intent(&repo, "main/sub", Some(c.commit), &d).await;
+    let out = repo
+        .commit(req("main", Some(c.commit), d, "b"))
+        .await
+        .unwrap();
+    assert_eq!(out.attempts, 1, "it swapped directly");
 }
 
 /// A linear branch `name` from `base`: one commit per (path, content), returning their ids.
