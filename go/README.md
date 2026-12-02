@@ -1,8 +1,10 @@
 # pail for Go
 
-`github.com/ArchAstro/pail/go` reads and writes pail repositories from Go. A Go service and
-the `pail` CLI can share one bucket: the library writes the formats the Rust pail writes,
-byte for byte where it matters (commit ids, page hashes, chunk boundaries).
+`github.com/ArchAstro/pail/go` reads and writes pail repositories from Go. It writes
+the formats the Rust pail writes, byte for byte where it matters (commit ids, page hashes,
+chunk boundaries), so a Go service and the `pail` CLI can read what the other wrote. Writing
+from Go to a bucket that Rust also writes or runs gc on is not safe yet: see "Not ported yet"
+below.
 
 | Package | What it has |
 |---|---|
