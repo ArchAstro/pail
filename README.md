@@ -614,14 +614,16 @@ uncontended   [pages ∥ commit object ∥ packs] ──▶ CAS ref        two r
               (the working copy remembers the ref's version: no read first)
 contended     after two lost swaps, the writer PUTs an intent (its delta) under
               intents/<branch>/; the writer of the oldest pending intent combines:
-              GET ref ∥ LIST intents → one commit per intent, in order, on the head
+              GET ref ∥ LIST intents → GET the others' intents → HEAD the packs and chunks
+              they name → one commit per intent, in order, on the head
               → [all objects] → ONE CAS lands the batch, recording the intents in the
               ref's `recent` list (so none lands twice); waiting writers watch the ref,
               and take over if it stands still for 1.5 s
 ```
 
 1. **Linear history, nothing squashed:** each intent is its own commit; an intent whose
-   paths changed since its base is skipped and its writer gets the conflict (exit 4).
+   paths changed since its base is skipped and its writer gets the conflict (exit 4). So is
+   one left by a dead writer whose objects `gc` has deleted since.
 2. **No starvation:** a direct attempt lists pending intents while its objects upload, and
    joins the batch instead of racing past it. (Before this, 16 writers lost 5 of 320
    commits to a 60 s give-up.)
