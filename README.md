@@ -105,10 +105,11 @@ its drafts, and readers read them.
 
 ### Go library
 
-`go/` (module `github.com/ArchAstro/pail/go`) reads and writes the same bucket from Go, for
+`go/` (module `github.com/ArchAstro/pail/go`) reads and writes the same formats from Go, for
 services that cannot link Rust. It has the store (`gs://`, `s3://`, `file://`, `memory://`,
 with the same conditional writes), the object formats, reads of refs, commits, trees and
-files, and branch policy. Commits, rewrites and drafts are not ported yet. See
+files, simple commits, and branch policy. Write leases, intents, rewrites, gc and drafts are
+not ported yet, so do not write from Go to a bucket that Rust also writes or runs gc on. See
 [go/README.md](go/README.md).
 
 ## Configuration

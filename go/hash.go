@@ -1,6 +1,7 @@
 // Package pail reads and writes pail repositories in an object store, in the formats the
 // Rust pail writes (src/hash.rs, enc.rs, pack.rs, manifest.rs, objects.rs): a Go program
-// and the pail CLI can share one bucket.
+// and the pail CLI can read what the other wrote. Go writes take no write leases and publish
+// no intents, so do not write from Go to a bucket that Rust also writes or runs gc on.
 package pail
 
 import (
