@@ -8,17 +8,28 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ArchAstro/pail/go/store"
 )
 
-// Repo reads a pail repository in a store (src/repo.rs). Immutable objects it reads are
-// checked against their hashes and cached in memory. It is safe for concurrent use.
+// Repo is a pail repository in a store (src/repo.rs). Immutable objects it reads are checked
+// against their hashes and cached in memory. It is safe for concurrent use; writes running
+// at once share one lease.
 type Repo struct {
 	Store *store.Store
 	// MaxObject, when positive, bounds every object the repository reads (a commit, a page,
 	// a pack range, a chunk), for a host that reads repositories it does not trust.
 	MaxObject int64
+	// LeaseWait is how long a write waits for a running `pail gc` before it fails with
+	// ErrGCRunning. NewRepo sets 10 minutes; zero does not wait.
+	LeaseWait time.Duration
+
+	// The write protocol's time, and its patience; tests replace them.
+	clock          clock
+	commitDeadline time.Duration
+	takeover       time.Duration
+	leases         writeLeases
 
 	mu        sync.Mutex
 	pages     map[Hash]*Page
@@ -35,7 +46,12 @@ const (
 
 // NewRepo is a repository in s.
 func NewRepo(s *store.Store) *Repo {
-	return &Repo{Store: s, pages: map[Hash]*Page{}, commits: map[Hash]*Commit{}}
+	return &Repo{
+		Store: s, LeaseWait: 10 * time.Minute,
+		clock: systemClock{}, commitDeadline: commitDeadline, takeover: combinerTakeover,
+		leases: writeLeases{taking: make(chan struct{}, 1)},
+		pages:  map[Hash]*Page{}, commits: map[Hash]*Commit{},
+	}
 }
 
 // Open opens the repository at a store URL (see store.Open).
@@ -170,11 +186,16 @@ func (r *Repo) Commit(ctx context.Context, id Hash) (*Commit, error) {
 	if ok {
 		return c, nil
 	}
+	return r.fetchCommit(ctx, id)
+}
+
+// fetchCommit reads a commit from the store, whatever the cache has.
+func (r *Repo) fetchCommit(ctx context.Context, id Hash) (*Commit, error) {
 	data, err := r.read(ctx, CommitKey(id))
 	if err != nil {
 		return nil, fmt.Errorf("commit %s: %w", id.Short(), err)
 	}
-	c, err = DecodeCommit(id, data)
+	c, err := DecodeCommit(id, data)
 	if err != nil {
 		return nil, err
 	}
