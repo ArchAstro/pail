@@ -35,18 +35,28 @@ func pailBin(t *testing.T) string {
 // pail runs the CLI in dir with a private config.
 func pail(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command(pailBin(t), args...)
+	pailBin(t)
+	out, err := tryPail(dir, args...)
+	if err != nil {
+		t.Fatalf("pail %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+func tryPail(dir string, args ...string) (string, error) {
+	out, err := pailCmd(dir, args...).CombinedOutput()
+	return string(out), err
+}
+
+func pailCmd(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command(os.Getenv("PAIL_BIN"), args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"PAIL_AUTHOR=Tester <t@example.com>",
 		"PAIL_CONFIG_GLOBAL="+filepath.Join(dir, ".global-config"),
 		"PAIL_DATE=1700000000 +0000",
 	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("pail %v: %v\n%s", args, err, out)
-	}
-	return string(out)
+	return cmd
 }
 
 // noise is n bytes that do not compress, so a large file is chunked and a mid-sized one is

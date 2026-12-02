@@ -2,6 +2,7 @@ package pail
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -35,24 +36,28 @@ func Init(ctx context.Context, s *store.Store, defaultBranch string) (*Repo, err
 }
 
 // CreateBranch makes branch point at the commit at. It fails with ErrExists if the branch
-// exists.
+// exists. Like CommitChanges it holds the write lease, so a concurrent gc does not delete a
+// commit no other branch reaches between the check that it exists and the new ref.
 func (r *Repo) CreateBranch(ctx context.Context, branch string, at Hash) error {
 	if err := ValidateBranch(branch); err != nil {
 		return err
 	}
-	c, err := r.Commit(ctx, at)
-	if err != nil {
-		return err
-	}
-	ref := RefValue{Commit: at, Root: &c.Root, Generation: &c.Generation}
-	_, ok, err := r.Store.Cas(ctx, RefKey(branch), ref.Encode(), nil)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrExists, branch)
-	}
-	return nil
+	return r.leased(ctx, func(l *lease) error {
+		// Not from the cache, which may remember a commit that gc has deleted since.
+		c, err := r.fetchCommit(ctx, at)
+		if err != nil {
+			return err
+		}
+		ref := RefValue{Commit: at, Root: &c.Root, Generation: &c.Generation}
+		created, err := r.swapRef(ctx, l, branch, &ref, nil)
+		if err != nil {
+			return err
+		}
+		if !created {
+			return fmt.Errorf("%w: %s", ErrExists, branch)
+		}
+		return nil
+	})
 }
 
 // DeleteBranch removes branch if it points at expected; otherwise it returns a
@@ -93,4 +98,55 @@ func (r *Repo) IsAncestor(ctx context.Context, a, b Hash) (bool, error) {
 		cur = c.Parent
 	}
 	return false, nil
+}
+
+// landedSince reports whether commit, swapped onto branch when its lineage was from, landed
+// (src/repo.rs landed_since): the branch has it, or the first rewrite since replaced a tip
+// that had it.
+func (r *Repo) landedSince(ctx context.Context, branch string, commit Hash, from Lineage) (bool, error) {
+	now, _, ok, err := r.ReadRef(ctx, branch)
+	if err != nil || !ok {
+		return false, err
+	}
+	if landed, err := r.IsAncestor(ctx, commit, now.Commit); err != nil || landed {
+		return landed, err
+	}
+	// Walk the branch's rewrites back to the first one after from.
+	at := now.Rewrite
+	for n := 0; at != nil && n < rewriteChainMax; n++ {
+		if from.Rewrite != nil && *at == *from.Rewrite {
+			return false, nil
+		}
+		rw, err := r.readRewrite(ctx, branch, *at)
+		if err != nil {
+			return false, err
+		}
+		if rw.Epoch == from.Epoch+1 {
+			return r.IsAncestor(ctx, commit, rw.Old)
+		}
+		if rw.Epoch <= from.Epoch {
+			return false, nil
+		}
+		at = rw.Prev
+	}
+	return false, nil
+}
+
+// rewriteChainMax is how many rewrites back a branch's history is followed.
+const rewriteChainMax = 256
+
+// readRewrite reads a rewrite's record.
+func (r *Repo) readRewrite(ctx context.Context, branch, id string) (*Rewrite, error) {
+	data, err := r.read(ctx, ReflogKey(branch, id))
+	if err != nil {
+		return nil, err
+	}
+	var rw Rewrite
+	if err := json.Unmarshal(data, &rw); err != nil {
+		return nil, fmt.Errorf("%w: rewrite %s/%s: %w", ErrCorrupt, branch, id, err)
+	}
+	if err := requireFields(data, "old", "new"); err != nil {
+		return nil, fmt.Errorf("%w: rewrite %s/%s: %w", ErrCorrupt, branch, id, err)
+	}
+	return &rw, nil
 }
