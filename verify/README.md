@@ -126,7 +126,7 @@ tests/drafts_refinement.rs ── the real draft::{Edit, Publish, Discard} and g
 ```sh
 cd verify && npm ci
 npm test            # scenarios pass in Quint
-npm run simulate    # random interleavings against `safety` (`step`, then writers only: `contendStep`; then `pr_sim.qnt`, `actions_sim.qnt`)
+npm run simulate    # random interleavings against `safety` (`step`; writers only: `contendStep`; an intent left behind, and gc: `orphanStep`; then `pr_sim.qnt`, `actions_sim.qnt`)
 npm run mutate:pr   # each design switch of pr.qnt off: the simulation must find a violation
 npm run witness:actions && npm run mutate:actions   # the cases actions.qnt reaches; each of its switches off is caught
 npm run simulate:events && npm run witness:events && npm run mutate:events   # the same for events/
@@ -186,6 +186,13 @@ one run in 10,000 to 20,000 at 100 steps, one in 150,000 at 60 (the old `--max-s
 (`nobodyPublishesAReuse`) is rarer still (one in about 200,000): the reuse scenarios cover it. Two mutations confirm it is
 not vacuous: gc ignoring writers' leases, or writers ignoring gc's, each break
 `branchIsComplete` within seconds.
+
+An intent that outlives its writer's lease, gc deleting what it names and a round that then
+finds it are some 60 steps in order, which neither `step` nor `contendStep` reaches.
+`orphanInit` starts where the intent is left behind and its writer's lease has run out, and
+`orphanStep` runs committing writers and gc from there. About one run in 500 of 100 steps has
+an intent landing past one that lost an object (`noRoundSkipsAnOrphan`, also in `npm run
+witness`).
 
 ## `pail events` (`events/events.qnt`)
 
@@ -429,8 +436,8 @@ scenarios through a generated adapter, so none keeps a hand-written copy of the 
 | action `upload(c)` (also) | the `LIST intents/main/` made with the upload: pending intents send `c` to `Intending` |
 | action `intend(c, at)` | `c`'s `PUT intents/main/<id>.json`; `at` orders it (the scenario's times must follow creation order) |
 | action `pollRef(c)` / `pollList(c)` | the ref read and intent listing of a poll, made together, released in either order |
-| action `wait(c)` | `c` polls again without combining (not the oldest intent) |
-| action `gather(c, vanished)` | the GETs of the other pending intents, then the batch's commit uploads |
+| action `wait(c)` | `c` polls again without combining (not the oldest intent); it combines at a later poll if a `tick` passed since (longer than `COMBINER_TAKEOVER`, which the Rust harness sleeps, as the writer reads the system's clock for it) |
+| action `gather(c, vanished)` | the GETs of the other pending intents, the HEADs of the packs and chunks they name (not held), then the batch's commit uploads |
 | action `batchSwap(c, d)` | the batch's conditional `PUT refs/main` |
 | action `cleanup(c)` | the DELETEs of the batch's intents |
 | action `batchRecheck(c)` | the ref read after an unanswered batch swap |
@@ -494,7 +501,7 @@ objects map to `store.qnt` tombstones.
 
 The Go library commits and creates branches, and does nothing else of `pail.qnt`: no gc, no
 rewrite, no landing of a stack, no commit that moves files between packs (repack and soft
-relocations) and none from a known head. Its harness runs the same 85 scenarios from the same
+relocations) and none from a known head. Its harness runs the same 89 scenarios from the same
 artifact. A client is a real `Repo` in `CommitChanges` or `CreateBranch`, behind a gate as in
 the table above, as long as Go implements its steps. From a client's first other step
 (`beginRewrite`, `beginReset`, `beginUndo`, `beginRebase`, `beginLand`, `locate`, `beginKnown`,
@@ -506,7 +513,7 @@ check only that the harness wrote what the model says. A step of Go's clients is
 
 Every scenario runs. What each checks of Go:
 
-- Every client is Go's (34; gc, where there is one, is played):
+- Every client is Go's (38; gc, where there is one, is played):
   `disjointReplayRun`, `overlapConflictRun`, `timeoutAppliedRun`, `timeoutDroppedRun`,
   `timeoutLandedUnderRun`, `gcCollectsAnAbandonedCommitRun`,
   `gcWaitsForAWriterReusingAnOldPageRun`, `writerWaitsForGcRun`, `combineAloneRun`,
@@ -518,7 +525,8 @@ Every scenario runs. What each checks of Go:
   `gcKeepsASharedChunkRun`, `gcWaitsForAWriterReusingAnOldChunkRun`,
   `staleGcRefusesToDeleteChunkRun`, `reuseNamesTheBasePackRun`, `reuseSurvivesAReplayRun`,
   `reuseThroughCombiningRun`, `staleBranchCreateRefusesRun`, `branchCreateAtTheEdgeRun`,
-  `createBranchLostReplyRun`.
+  `createBranchLostReplyRun`, `orphanedIntentLandsRun`, `orphanedIntentLostItsPackRun`,
+  `orphanedIntentLostAChunkRun`, `orphanedIntentLostItsBaseRun`.
 - The model plays a client, and Go's clients act on what it left (18):
   `rewordCarriesRun`, `rewordAfterLostSwapRun`, `gcKeepsRewrittenHistoryRun`,
   `undoCarriesRun`, `resetAfterLostSwapRun`, `resetCarriesRun`, `resetConflictRun`,
@@ -568,12 +576,10 @@ What no scenario makes a Go writer do, so that only Go's own tests check it:
   land a batch on a rewritten branch (`TestCombineKeepsTheLineage`); recheck an unanswered swap
   after a second rewrite, or with a record older than its attempt
   (`TestUnansweredSwapIgnoresOlderRewrites`); find its lease stale again at the next poll;
-  combine an intent whose objects are gone, or that has relocations, also of a file that the
-  head has in another pack by then (`TestSoftRelocationOfAMovedFile`).
+  combine an intent that has relocations, also of a file that the head has in another pack by
+  then (`TestSoftRelocationOfAMovedFile`).
 
-`crash`, `giveUp` and combining though not the oldest are in no scenario. One thing differs on
-purpose: where a pending intent's base is gone, `gatherNext` fails the round and Go skips the
-intent (its writer is dead). No scenario has that either.
+`crash` and `giveUp` are in no scenario.
 
 ## What it found
 
@@ -634,12 +640,32 @@ Lease timing (`clock.qnt`, below) found three more, each in `src/lease.rs` or `s
 Each was a counterexample of `quint run` (branchIsComplete / safety within seconds), with
 the fix undone, before it was a fix.
 
+One the model missed until it was reported:
+
+11. `orphanedIntentLostItsPackRun`: alice writes her intent and stalls (or dies, or, before
+    that withdrew it, fails) until the others no longer see her lease. gc deletes her pack:
+    no page names it, and only her lease kept it. Dave combines and lands her intent, so the
+    branch names a pack that is gone. The model's round stored the packs of the intents it
+    landed over again, where the real one stores only commits and pages, so it healed the
+    loss. It did not heal lost chunks (`orphanedIntentLostAChunkRun`), but no simulation got
+    that far. With `storedBatchLevel` storing what the code does, `orphanStep` breaks
+    `packsAreStored` and `chunksAreStored`. If the base was gone instead, the round failed,
+    in the model as in the code, for every writer that met the intent
+    (`orphanedIntentLostItsBaseRun`). `Repo::combine` now looks for what others' intents
+    name, and skips one that lost any of it.
+
 ## Combining (`combine.qnt`)
 
 A writer that loses both direct attempts (or whose upload finds intents pending) writes an
 intent and polls. Whoever combines lands every pending intent in one swap, oldest first,
 skipping any that conflicts with what lands before it, and records each in the ref's
-`recent`. New property `recentIsTruthful`: each landed intent names a commit on the branch
+`recent`. It also skips another's intent whose base, or a pack or chunk it names, is gone
+(`intentIsStored`): the writer's lease, which kept them, must be gone too. The round looks
+under its own lease, so what it finds stays until its swap: gc waits for that lease, or
+finds it older than `TTL`, and then the check before the swap refuses it ("Lease timing"). Its
+own intent needs no look, for the same reason.
+
+New property `recentIsTruthful`: each landed intent names a commit on the branch
 made of it. `publishedIsOnBranch`, `conflictedHasNothingOnBranch` and `landsAtMostOnce`
 now cover combined commits.
 
@@ -647,9 +673,17 @@ now cover combined commits.
   `step` rarely gets a writer through two lost races. 100,000 contended runs: no violation.
 - Scenarios: `combineAloneRun`, `joinedBatchRun` (a writer joins, waits, finds its intent
   landed), `conflictSkippedRun`, `batchSwapLostRun`.
-- Simplifications: any writer may combine at any time (the stall takeover is by time);
-  `INTENT_MAX_AGE` and `RECENT_MAX` are never reached; reading the intents and storing the
-  batch are one step.
+- Intents left behind: `orphanedIntentLandsRun` (its objects are stored: it lands, naming its
+  writer's pack), `orphanedIntentLostItsPackRun`, `orphanedIntentLostAChunkRun` (one of two
+  chunks is gone, the other is a live file's too), `orphanedIntentLostItsBaseRun`.
+- Mutants of the model, each breaking `safety` under `orphanStep`: no `intentIsStored` in
+  `gatherNext`, its packs not looked for, its chunks not looked for.
+- Simplifications: any writer may combine at any time (the stall takeover is by time); an
+  intent never gets too old (`INTENT_MAX_AGE`), so more of them outlive their leases than in
+  fact; `RECENT_MAX` is never reached; reading the intents, looking for their objects and
+  storing the batch are one step; a request of a round that fails is `giveUp` (withdraw, then
+  fail); a branch is never deleted and has none below its name, so the intents such branches
+  leave in its listing are not modelled (`tests/repo.rs`, `go/combine_test.go`).
 
 ## Rewrites (`rewrite.qnt`)
 
@@ -884,9 +918,7 @@ path with the content it has, and the new page names a new pack.
   decoy blob it adds, so two writers' packs of one content differ). Content already stored
   (`reuse`) is modelled for direct and combined commits (below). A repack's retry (recompute from
   the new tip) is a new `commit` call, played by another client in the model. A stack's
-  files are not reused from its base. A combining round re-creates the writer's pack in the
-  model (a no-op where it is stored, as in the real code; the real one never needs it, since
-  intents older than `INTENT_MAX_AGE` are ignored and gc's grace is far longer).
+  files are not reused from its base.
 
 ## Chunks (`bucket.qnt`, `gc.qnt`)
 
@@ -907,9 +939,8 @@ deletes the unmarked, old ones, in the same loop as every other prefix (`GcSweep
 - Model: contents in `HUGE` (`h1`, `h2`) are chunked, `CHUNKS` says into what (`k1`..`k3`, `k1`
   shared). A chunk is `chunks: Space[str, str]`, its name to the bytes it holds (a chunk
   stored without its bytes holds none). A commit that writes a huge path stores the chunks of
-  its content that are not stored yet (`storedWith`, every protocol: a combined intent or a
-  rewrite's copy stores them too, which the real code does not need, as the writer already
-  has; `create` is a no-op there). The chunks a page names are fixed by its tree's contents,
+  its content that are not stored yet (`storedWith`; a combined intent's commit and a
+  rewrite's copy store none, as the writer has). The chunks a page names are fixed by its tree's contents,
   so a page's identity (tree and pack locs) does not change.
   gc's `Young`, `spared` and `liveChunks` cover chunks like packs; the phase is
   `GcSweepingChunks`, after packs, and listing and every delete are guarded by `Lease::check`

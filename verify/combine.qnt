@@ -16,11 +16,14 @@
 /// ```
 ///
 /// A round reads the ref and lists the intents, reads each pending one (one withdrawn
-/// meanwhile is skipped), builds one commit per intent on the head, oldest first, skipping
-/// any whose paths changed since its base, stores them and swaps the ref to the last,
-/// adding the batch to the ref's `recent`. Reading the intents and storing the batch are
-/// one step: nothing another writer does in between changes the batch (commits are
-/// immutable, intents are read already, gc waits for the lease). The oldest pending intent's writer combines;
+/// meanwhile is skipped), looks for the objects the others' name (`intentIsStored`: an
+/// intent whose writer's lease is gone may have lost some to gc, and is skipped), builds one
+/// commit per intent on the head, oldest first, skipping any whose paths changed since its
+/// base, stores them and swaps the ref to the last, adding the batch to the ref's `recent`.
+/// Reading the intents, looking for their objects and storing the batch are one step:
+/// nothing another does in between changes the batch (commits are immutable, intents are
+/// read already, and gc waits for this writer's lease, or finds it stale, and then the swap
+/// is refused). The oldest pending intent's writer combines;
 /// the rest poll, unless the ref stalls (`COMBINER_TAKEOVER`), so here anyone may.
 module combine {
   import store.* from "./store"
@@ -96,7 +99,8 @@ module combine {
   pure def waitNext(s: State, c: str): State =
     withClient(s, c, { ...client(s, c), phase: Polling, comb: NO_COMB })
 
-  /// The deadline passed (`COMMIT_DEADLINE`): withdraw, then fail.
+  /// The deadline passed (`COMMIT_DEADLINE`), or a request of the round failed: withdraw,
+  /// then fail.
   pure def giveUpCan(s: State, c: str): bool = client(s, c).phase == Deciding
 
   pure def giveUpNext(s: State, c: str): State =
@@ -151,29 +155,26 @@ module combine {
   }
 
   /// Read the pending intents (`vanished`: those read after they were withdrawn), build the
-  /// batch and store every commit of it with its page. An intent on a base gone from the
-  /// store fails the round, as reading its tree fails `combine`.
+  /// batch of those still stored (mine is, under my lease) and store every commit of it with
+  /// its page.
   pure def gatherCan(s: State, c: str, vanished: Set[str]): bool =
     client(s, c).phase == Deciding and vanished.forall(v => vanishable(s, c).contains(v))
 
   pure def gatherNext(s: State, c: str, vanished: Set[str]): State = {
     val cl = client(s, c)
-    val ws = pending(cl, c).exclude(vanished)
-    if (ws.exists(w => not(isLive(s.bucket.commits, body(s.bucket.intents, w).base))))
-      finished(s, c, { ...cl, phase: Done, outcome: Unknown })
-    else
-      Set(built(s.bucket, ws, cl.comb.head.commit)).fold(s, (none, r) =>
-        if (r.batch == Set()) withClient(s, c, { ...cl, phase: Polling, comb: NO_COMB })
-        else {
-          val after = {
-            ...s,
-            bucket: storedBatch(s.bucket, r.batch),
-            clients: s.clients.set(c,
-              { ...cl, phase: BatchSwapping, comb: { ...cl.comb, batch: r.batch, tip: r.tip } }),
-          }
-          guarded(after, c, batchSwapNext(after, c, Dropped))
+    val ws = pending(cl, c).exclude(vanished).filter(w => w == c or intentIsStored(s.bucket, w))
+    Set(built(s.bucket, ws, cl.comb.head.commit)).fold(s, (none, r) =>
+      if (r.batch == Set()) withClient(s, c, { ...cl, phase: Polling, comb: NO_COMB })
+      else {
+        val after = {
+          ...s,
+          bucket: storedBatch(s.bucket, r.batch),
+          clients: s.clients.set(c,
+            { ...cl, phase: BatchSwapping, comb: { ...cl.comb, batch: r.batch, tip: r.tip } }),
         }
-      )
+        guarded(after, c, batchSwapNext(after, c, Dropped))
+      }
+    )
   }
 
   /// The ref's `recent` with the batch landed.

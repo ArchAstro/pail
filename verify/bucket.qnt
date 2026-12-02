@@ -383,6 +383,29 @@ module bucket {
       )
     )
 
+  /// The packs and chunks `w`'s intent names: for each big file its change or its
+  /// relocations write, the pack it reuses or `w`'s own; for each huge one, its chunks.
+  pure def intentPacks(b: Bucket, w: str): Set[PackId] = {
+    val i = body(b.intents, w)
+    i.delta.keys().filter(p => isBig(i.delta.get(p)))
+      .map(p => if (i.reuse.keys().contains(p)) i.reuse.get(p) else [w])
+      .union(if (softContents(i.reloc) == Set()) Set() else Set([w]))
+  }
+
+  pure def intentChunks(b: Bucket, w: str): Set[str] = {
+    val d = body(b.intents, w).delta
+    d.keys().filter(p => isHuge(d.get(p))).fold(Set(), (acc, p) => acc.union(CHUNKS.get(d.get(p))))
+  }
+
+  /// Whether what landing `w`'s intent needs is stored: its base, to see what changed since,
+  /// and every pack and chunk the commit would name. `w`'s lease keeps them; once it is gone
+  /// gc may have deleted some, and then `w` is dead.
+  pure def intentIsStored(b: Bucket, w: str): bool = and {
+    allStored(b, Set(body(b.intents, w).base)),
+    intentPacks(b, w).forall(k => isLive(b.packs, k)),
+    intentChunks(b, w).forall(k => isLive(b.chunks, k)),
+  }
+
   /// Every commit of a combining round, stored in one wave.
   pure def storedBatch(b: Bucket, batch: Set[Entry]): Bucket =
     Set(batch.fold(1000, (m, e) => if (e.ancestors.size() < m) e.ancestors.size() else m)).fold(b, (nl, lo) =>
@@ -393,12 +416,18 @@ module bucket {
       )
     )
 
-  /// The batch's commits with `n` ancestors: each in its writer's pack, uploaded already
-  /// with the writer's first attempt, except the paths its intent reuses, which carry the
-  /// location the intent's entry has.
+  /// The batch's commits with `n` ancestors, each with its page and nothing else: its big
+  /// files are in its writer's pack, uploaded with the writer's first attempt, or, at the
+  /// paths its intent reuses, where the intent's entry says; its huge files' chunks were
+  /// uploaded too. A round stores none of them again, so they had better be there
+  /// (`intentIsStored`).
   pure def storedBatchLevel(b: Bucket, batch: Set[Entry], n: int): Bucket =
     batch.filter(e => e.ancestors.size() == n).fold(b, (acc, e) =>
-      storedWith(acc, e.commit, e.tree, e.ancestors, e.wrote, e.reuse)
+      storedCopy(acc, e.commit, e.tree, e.ancestors, PATHS.filter(p => isBig(e.tree.get(p))).mapBy(p =>
+        if (e.reuse.keys().contains(p)) e.reuse.get(p)
+        else if (e.wrote.contains(p)) packOf(e.commit)
+        else body(acc.commits, newest(e.ancestors)).locs.get(p)
+      ))
     )
 
   /// Commits stored together (at most four: a writer each), each after its parent (a

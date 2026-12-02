@@ -50,6 +50,9 @@ const GC: &str = "gc";
 const GRACE: i64 = 1000;
 /// How long a released actor may take to reach its next request.
 const SETTLE: Duration = Duration::from_secs(20);
+/// Past `COMBINER_TAKEOVER` in repo.rs: a waiting writer whose ref stood still this long
+/// combines though it is not the oldest.
+const TAKEOVER: Duration = Duration::from_millis(1700);
 /// A tick of the model's clock (`bucket.qnt`): a sixth of `LEASE_TTL`.
 const TICK_SECS: i64 = 100;
 /// The store's clock at tick 0, in unix seconds.
@@ -131,7 +134,7 @@ fn pail_refines_the_model() {
     }
     assert_eq!(
         results.len(),
-        85,
+        89,
         "every scenario in verify/scenarios.qnt ran"
     );
 }
@@ -1050,6 +1053,8 @@ struct Writer {
     known: Option<KnownHead>,
     /// Where it is on the combining path (`Intending` ..), once it has written its intent.
     combining: Option<&'static str>,
+    /// When it last decided to wait for the oldest intent's writer, and the tick then.
+    waited: Option<(std::time::Instant, i64)>,
     /// Its intent's id and the time the scenario gave it.
     intent: Option<(String, i64)>,
     round: Round,
@@ -1103,6 +1108,8 @@ struct Harness {
     record_ids: HashMap<String, i64>,
     /// Each object's body as last seen, so a deleted one keeps it (`store.qnt` tombstones).
     bodies: Mutex<HashMap<String, RuntimeValue>>,
+    /// Intents by their bytes, as read when written: gc may delete what one names.
+    intents: Mutex<HashMap<Bytes, RuntimeValue>>,
     /// Pages by key: the tree each holds.
     trees: Mutex<HashMap<String, Tree>>,
     /// Each page's big files: the pack they are in.
@@ -2206,6 +2213,18 @@ impl Harness {
         }
     }
 
+    /// A tick is far longer than a waiting writer gives the oldest intent's, but the real
+    /// writer takes that time from the system's clock: if the scenario ticked since it last
+    /// waited, let the time pass before it polls.
+    fn stand_still(&mut self, actor: &str) -> Result<(), String> {
+        let now = self.clock.ticks();
+        let waited = &mut self.writer(actor)?.waited;
+        if let Some((at, _)) = waited.take_if(|(_, tick)| *tick < now) {
+            std::thread::sleep(TAKEOVER.saturating_sub(at.elapsed()));
+        }
+        Ok(())
+    }
+
     /// After a poll request: once both are answered, the writer withdraws (landed or
     /// conflicted) or goes on deciding.
     fn polled(&mut self, actor: &str) -> Result<(), String> {
@@ -2749,6 +2768,15 @@ impl Harness {
     /// An intent as the model's `Intent`: its base, its delta decoded from the leaf page it
     /// carries, and the time the scenario gave it.
     fn intent_value(&self, writer: &str, data: &Bytes) -> Result<RuntimeValue, String> {
+        if let Some(v) = self.intents.lock().unwrap().get(data) {
+            return Ok(v.clone());
+        }
+        let v = self.read_intent(writer, data)?;
+        self.intents.lock().unwrap().insert(data.clone(), v.clone());
+        Ok(v)
+    }
+
+    fn read_intent(&self, writer: &str, data: &Bytes) -> Result<RuntimeValue, String> {
         #[derive(serde::Deserialize)]
         struct Stored {
             base: Option<Hash>,
@@ -3291,6 +3319,7 @@ impl generated::Implementation for Harness {
             intent_writers: HashMap::new(),
             record_ids: HashMap::new(),
             bodies: Mutex::default(),
+            intents: Mutex::default(),
             trees: Mutex::default(),
             page_locs: Mutex::default(),
             pack_names: Mutex::default(),
@@ -3482,12 +3511,14 @@ impl generated::Implementation for Harness {
 
     fn poll_ref(&mut self, arguments: &[RuntimeValue]) -> Result<(), String> {
         let c = Harness::actor_arg(arguments)?;
+        self.stand_still(&c)?;
         self.release(&c, Request::ReadRef, None, Delivery::Answered)?;
         self.polled(&c)
     }
 
     fn poll_list(&mut self, arguments: &[RuntimeValue]) -> Result<(), String> {
         let c = Harness::actor_arg(arguments)?;
+        self.stand_still(&c)?;
         self.release(&c, Request::ListIntents, None, Delivery::Answered)?;
         self.polled(&c)
     }
@@ -3499,6 +3530,7 @@ impl generated::Implementation for Harness {
         if !(p.holds(Request::ReadRef) || p.holds(Request::ListIntents)) {
             return Err(format!("{c} is not polling again"));
         }
+        self.writer(&c)?.waited = Some((std::time::Instant::now(), self.clock.ticks()));
         self.new_round(&c)
     }
 

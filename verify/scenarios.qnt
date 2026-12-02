@@ -3395,4 +3395,292 @@ module scenarios {
       }),
       state' = state,
     })
+
+  // ---------- intents that outlive their writers' leases ----------
+  //
+  // Alice loses twice and, at tick 2, writes her intent. She stalls: her refreshes never land,
+  // and at tick 6 the others no longer see her lease, while the intent is not yet so old that
+  // they ignore it (`INTENT_MAX_AGE`, which is `TTL`). Dave finds it pending and joins. As the
+  // oldest it is alice's to combine; the ref stands still (a tick), so dave does.
+
+  pure val BOB_TIP: CommitId = ["root", "bob"]
+
+  /// gc ran meanwhile, but what alice's intent names is young: dave lands it with his own,
+  /// the commit naming the pack she stored. She finds it landed.
+  /// @conformance
+  run orphanedIntentLandsRun = init
+    .then(begin("alice", ROOT, BIG_A))
+    .then(lease("alice"))
+    .then(checkLeases("alice"))
+    .then(readRef("alice"))
+    .then(upload("alice"))
+    .then(swap("alice", Dropped))
+    .then(recheck("alice"))
+    .then(readRef("alice"))
+    .then(begin("bob", ROOT, BOB_B))
+    .then(lease("bob"))
+    .then(checkLeases("bob"))
+    .then(readRef("bob"))
+    .then(upload("bob"))
+    .then(swap("bob", Answered))
+    .then(tick)
+    .then(tick)
+    .then(upload("alice"))
+    .then(swap("alice", Answered))
+    .then(intend("alice", 1))
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(gcLease)
+    .then(gcCheckLeases)
+    .then(gcMark)
+    .then(gcListCommits)
+    .then(gcListPages)
+    .then(gcListPacks)
+    .then(gcListChunks)
+    .then(gcDone)
+    .then(begin("dave", BOB_TIP, DAVE_B))
+    .then(lease("dave"))
+    .then(checkLeases("dave"))
+    .then(readRef("dave"))
+    .then(upload("dave"))
+    .then(intend("dave", 2))
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(wait("dave"))
+    .then(tick)
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(gather("dave", Set()))
+    .then(batchSwap("dave", Answered))
+    .then(cleanup("dave"))
+    .then(all {
+      assert(all {
+        client(state, "dave").outcome == Published,
+        tip(state.bucket).commit == BOB_TIP.append("alice+").append("dave+"),
+        treeOf(state.bucket, tip(state.bucket).commit) == Map("a" -> "p1", "b" -> "3"),
+        body(state.bucket.commits, tip(state.bucket).commit).locs == Map("a" -> ["alice"]),
+        packsAreStored,
+        relocateKeepsContent,
+        liveKeys(state.bucket.intents) == Set(),
+      }),
+      state' = state,
+    })
+    .then(pollRef("alice"))
+    .then(pollList("alice"))
+    .then(withdraw("alice"))
+    .then(all {
+      assert(all {
+        client(state, "alice").outcome == Published,
+      }),
+      state' = state,
+    })
+
+  /// The grace period had passed: gc deleted alice's pack, which no page names. Landing her
+  /// intent would publish a page that names it, so dave skips it and lands his own.
+  /// @conformance
+  run orphanedIntentLostItsPackRun = init
+    .then(begin("alice", ROOT, BIG_A))
+    .then(lease("alice"))
+    .then(checkLeases("alice"))
+    .then(readRef("alice"))
+    .then(upload("alice"))
+    .then(swap("alice", Dropped))
+    .then(recheck("alice"))
+    .then(readRef("alice"))
+    .then(begin("bob", ROOT, BOB_B))
+    .then(lease("bob"))
+    .then(checkLeases("bob"))
+    .then(readRef("bob"))
+    .then(upload("bob"))
+    .then(swap("bob", Answered))
+    .then(tick)
+    .then(tick)
+    .then(upload("alice"))
+    .then(swap("alice", Answered))
+    .then(intend("alice", 1))
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(graceElapses)
+    .then(gcLease)
+    .then(gcCheckLeases)
+    .then(gcMark)
+    .then(gcListCommits)
+    .then(gcDeleteCommit(BIG_1))
+    .then(gcListPages)
+    .then(gcDeletePage({ tree: Map("a" -> "p1", "b" -> "0"), locs: Map("a" -> ["alice"]) }))
+    .then(gcListPacks)
+    .then(gcDeletePack(["alice"]))
+    .then(gcListChunks)
+    .then(gcDone)
+    .then(begin("dave", BOB_TIP, DAVE_B))
+    .then(lease("dave"))
+    .then(checkLeases("dave"))
+    .then(readRef("dave"))
+    .then(upload("dave"))
+    .then(intend("dave", 2))
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(wait("dave"))
+    .then(tick)
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(gather("dave", Set()))
+    .then(batchSwap("dave", Answered))
+    .then(cleanup("dave"))
+    .then(all {
+      assert(all {
+        client(state, "dave").outcome == Published,
+        tip(state.bucket).commit == BOB_TIP.append("dave+"),
+        treeOf(state.bucket, tip(state.bucket).commit) == Map("a" -> "0", "b" -> "3"),
+        packsAreStored,
+        relocateKeepsContent,
+        liveKeys(state.bucket.intents) == Set("alice"),
+      }),
+      state' = state,
+    })
+
+  /// The same with a chunked file. Bob's file has one of its two chunks, so gc keeps that one
+  /// and deletes the other: every chunk must be there.
+  /// @conformance
+  run orphanedIntentLostAChunkRun = init
+    .then(begin("alice", ROOT, Map("a" -> "h1")))
+    .then(lease("alice"))
+    .then(checkLeases("alice"))
+    .then(readRef("alice"))
+    .then(upload("alice"))
+    .then(swap("alice", Dropped))
+    .then(recheck("alice"))
+    .then(readRef("alice"))
+    .then(begin("bob", ROOT, Map("b" -> "h2")))
+    .then(lease("bob"))
+    .then(checkLeases("bob"))
+    .then(readRef("bob"))
+    .then(upload("bob"))
+    .then(swap("bob", Answered))
+    .then(tick)
+    .then(tick)
+    .then(upload("alice"))
+    .then(swap("alice", Answered))
+    .then(intend("alice", 1))
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(graceElapses)
+    .then(gcLease)
+    .then(gcCheckLeases)
+    .then(gcMark)
+    .then(gcListCommits)
+    .then(gcDeleteCommit(BIG_1))
+    .then(gcListPages)
+    .then(gcDeletePage({ tree: Map("a" -> "h1", "b" -> "0"), locs: Map() }))
+    .then(gcListPacks)
+    .then(gcListChunks)
+    .then(gcDeleteChunk("k2"))
+    .then(gcDone)
+    .then(begin("dave", BOB_TIP, DAVE_B))
+    .then(lease("dave"))
+    .then(checkLeases("dave"))
+    .then(readRef("dave"))
+    .then(upload("dave"))
+    .then(intend("dave", 2))
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(wait("dave"))
+    .then(tick)
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(gather("dave", Set()))
+    .then(batchSwap("dave", Answered))
+    .then(cleanup("dave"))
+    .then(all {
+      assert(all {
+        client(state, "dave").outcome == Published,
+        tip(state.bucket).commit == BOB_TIP.append("dave+"),
+        liveKeys(state.bucket.chunks) == Set("k1", "k3"),
+        chunksAreStored,
+        chunkedFilesReadBack,
+        liveKeys(state.bucket.intents) == Set("alice"),
+      }),
+      state' = state,
+    })
+
+  /// Alice's base was a commit bob never landed, and gc deleted it. Without it nobody can
+  /// tell what changed since, and the intent must not fail dave's round: he skips it and
+  /// lands his own.
+  /// @conformance
+  run orphanedIntentLostItsBaseRun = init
+    .then(begin("bob", ROOT, BOB_B))
+    .then(lease("bob"))
+    .then(checkLeases("bob"))
+    .then(readRef("bob"))
+    .then(upload("bob"))
+    .then(begin("carol", ROOT, CAROL_B))
+    .then(lease("carol"))
+    .then(checkLeases("carol"))
+    .then(readRef("carol"))
+    .then(upload("carol"))
+    .then(begin("alice", BOB_TIP, ALICE_A))
+    .then(lease("alice"))
+    .then(checkLeases("alice"))
+    .then(readRef("alice"))
+    .then(upload("alice"))
+    .then(swap("alice", Dropped))
+    .then(recheck("alice"))
+    .then(readRef("alice"))
+    .then(swap("carol", Answered))
+    .then(swap("bob", Answered))
+    .then(readRef("bob"))
+    .then(tick)
+    .then(tick)
+    .then(upload("alice"))
+    .then(swap("alice", Answered))
+    .then(intend("alice", 1))
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(tick)
+    .then(graceElapses)
+    .then(gcLease)
+    .then(gcCheckLeases)
+    .then(gcMark)
+    .then(gcListCommits)
+    .then(gcDeleteCommit(ALICE_1))
+    .then(gcDeleteCommit(BOB_TIP))
+    .then(gcListPages)
+    .then(gcDeletePage({ tree: Map("a" -> "0", "b" -> "1"), locs: Map() }))
+    .then(gcDeletePage({ tree: Map("a" -> "1", "b" -> "0"), locs: Map() }))
+    .then(gcListPacks)
+    .then(gcListChunks)
+    .then(gcDone)
+    .then(begin("dave", CAROL_PACK, DAVE_B))
+    .then(lease("dave"))
+    .then(checkLeases("dave"))
+    .then(readRef("dave"))
+    .then(upload("dave"))
+    .then(intend("dave", 2))
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(wait("dave"))
+    .then(tick)
+    .then(pollRef("dave"))
+    .then(pollList("dave"))
+    .then(gather("dave", Set()))
+    .then(batchSwap("dave", Answered))
+    .then(cleanup("dave"))
+    .then(all {
+      assert(all {
+        client(state, "bob").outcome == Conflicted,
+        client(state, "dave").outcome == Published,
+        tip(state.bucket).commit == CAROL_PACK.append("dave+"),
+        treeOf(state.bucket, tip(state.bucket).commit) == Map("a" -> "0", "b" -> "3"),
+        branchIsComplete,
+        liveKeys(state.bucket.intents) == Set("alice"),
+      }),
+      state' = state,
+    })
 }

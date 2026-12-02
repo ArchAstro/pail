@@ -107,8 +107,8 @@ func TestPailRefinesTheModel(t *testing.T) {
 	if err := fixtures.Validate(artifact); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(artifact.Scenarios); n != 85 {
-		t.Fatalf("%d scenarios, want every one of verify/scenarios.qnt (85)", n)
+	if n := len(artifact.Scenarios); n != 89 {
+		t.Fatalf("%d scenarios, want every one of verify/scenarios.qnt (89)", n)
 	}
 	for _, played := range []map[string]string{playedThenGo, goThenPlayed} {
 		for name := range played {
@@ -379,8 +379,9 @@ func newPailHarness(t *testing.T, initial refinements.RuntimeValue, fixtures *re
 func (h *pailHarness) repoOn(g *gate) *Repo {
 	r := NewRepo(store.New(g, "", "memory://"))
 	r.clock = h.clock
-	// The model has no deadlines, and lets any writer combine or wait.
-	r.LeaseWait, r.commitDeadline, r.takeover = 1e6*time.Hour, 1e6*time.Hour, 1e6*time.Hour
+	// The model has no deadlines, and lets any writer combine or wait: one that is not the
+	// oldest combines once the ref has stood still for a tick.
+	r.LeaseWait, r.commitDeadline, r.takeover = 1e6*time.Hour, 1e6*time.Hour, modelTick
 	return r
 }
 

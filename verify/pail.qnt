@@ -376,6 +376,78 @@ module pail {
     }
   }
 
+  /// `c` begins `delta` on the root and gets to its first swap.
+  pure def toSwap(s: State, c: str, delta: Delta): State =
+    uploadNext(readRefNext(checkLeasesNext(leaseNext(beginNext(s, c, ROOT, delta), c), c), c), c)
+
+  /// Alice loses twice (a swap dropped, then bob lands), writes her intent and stalls until
+  /// the others no longer see her lease.
+  pure def orphaned(delta: Delta): State = {
+    val retried = readRefNext(recheckNext(swapNext(toSwap(INITIAL, "alice", delta), "alice", Dropped), "alice"), "alice")
+    val landed = swapNext(toSwap(retried, "bob", Map("b" -> "1")), "bob", Answered)
+    val lost = swapNext(uploadNext(tickNext(tickNext(landed)), "alice"), "alice", Answered)
+    1.to(TTL - 2).fold(intendNext(lost, "alice", 1), (s, t) => tickNext(s))
+  }
+
+  action orphanInit = {
+    nondet delta = Set(Map("a" -> "1"), Map("a" -> "p1"), Map("a" -> "h1")).oneOf()
+    state' = orphaned(delta)
+  }
+
+  /// Committing writers and gc only, from `orphanInit`: gc deleting what an intent names,
+  /// then a round finding the intent, are too many steps for random runs of `step`, so
+  /// `npm run simulate` runs this too.
+  action orphanStep = {
+    nondet c = CLIENTS.oneOf()
+    nondet base = liveKeys(state.bucket.commits).oneOf()
+    nondet delta = DELTAS.oneOf()
+    nondet d = Set(Answered, Answered, Lost, Dropped).oneOf()
+    nondet at = Set(1, 2, 3).oneOf()
+    nondet slow = 1.to(4 * SLOW).oneOf()
+    any {
+      // Rarely, so that gc mostly gets to its deletes before a writer begins.
+      all { slow == 1, begin(c, base, delta) },
+      lease(c),
+      checkLeases(c),
+      readRef(c),
+      upload(c),
+      swap(c, d),
+      recheck(c),
+      intend(c, at),
+      pollRef(c),
+      pollList(c),
+      wait(c),
+      nondet vanished = vanishable(state, c).powerset().oneOf()
+      gather(c, vanished),
+      batchSwap(c, d),
+      cleanup(c),
+      batchRecheck(c),
+      withdraw(c),
+      gcLease,
+      gcCheckLeases,
+      gcMark,
+      gcListCommits,
+      gcListPages,
+      gcListPacks,
+      gcListChunks,
+      gcDone,
+      graceElapses,
+      all { slow == 1, tick },
+      all { slow <= 2, refreshAck(c) },
+      all { slow <= 2, refreshAck(GC) },
+      all { slow <= 2, refreshLand(c, d) },
+      all { slow <= 2, refreshLand(GC, d) },
+      nondet id = state.collector.doomedCommits.union(Set(ROOT)).oneOf()
+      gcDeleteCommit(id),
+      nondet t = state.collector.doomedPages.union(Set(ROOT_PAGE)).oneOf()
+      gcDeletePage(t),
+      nondet k = state.collector.doomedPacks.union(Set(ROOT)).oneOf()
+      gcDeletePack(k),
+      nondet ck = state.collector.doomedChunks.union(Set("")).oneOf()
+      gcDeleteChunk(ck),
+    }
+  }
+
   // ---------- properties ----------
 
   /// Every commit a ref reaches, and its page, is stored: no ref dangles.
@@ -628,6 +700,12 @@ module pail {
   //
   // Each is the negation of a state that matters, to run as an invariant that must be
   // violated (`npm run witness`): simulation that never gets there checks nothing about it.
+
+  /// An intent landed past another that is pending still and has lost a pack or a chunk to gc
+  /// (or a commit or page of its base).
+  val noRoundSkipsAnOrphan: bool =
+    recentOf(state.bucket) == Map()
+      or liveKeys(state.bucket.intents).exclude(recentOf(state.bucket).keys()).forall(w => intentIsStored(state.bucket, w))
 
   /// gc has deleted a pack.
   val gcNeverDeletesAPack: bool = state.bucket.packs.keys().forall(k => isLive(state.bucket.packs, k))
