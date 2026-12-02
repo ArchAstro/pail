@@ -2195,7 +2195,7 @@ impl Repo {
                 .unwrap_or(&[]);
             // A commit onto its base only never combines: it swaps from the head it read
             // (a pending intent lands later, on top).
-            if !exact_base && !pending_intents(recent_now, listed).is_empty() {
+            if !exact_base && !pending_intents(&req.branch, recent_now, listed).is_empty() {
                 pages_written += written.pages;
                 if checked.is_none() {
                     if let Some(check) = check {
@@ -2417,7 +2417,7 @@ impl Repo {
             }
             // One designated combiner: the writer of the oldest pending intent. The rest only
             // watch the ref (one read per poll) unless it stalls; then anyone combines.
-            let oldest = pending_intents(&head.recent, listed.clone())
+            let oldest = pending_intents(&req.branch, &head.recent, listed.clone())
                 .into_iter()
                 .next();
             let designated = oldest.as_ref().is_none_or(|o| *o >= mine.id);
@@ -2507,7 +2507,7 @@ impl Repo {
         listed: Vec<(String, u64)>,
         mine: &Intent,
     ) -> Result<Option<(Hash, Version, Vec<Landed>, Lineage)>> {
-        let mut pending = pending_intents(&head.recent, listed);
+        let mut pending = pending_intents(branch, &head.recent, listed);
         if !pending.contains(&mine.id) {
             pending.push(mine.id.clone());
             pending.sort();
@@ -2662,15 +2662,17 @@ const INTENT_MAX_AGE: Duration = Duration::from_secs(600);
 
 /// Intent ids under a branch's prefix that are neither landed (in `recent`) nor abandoned,
 /// oldest first.
-fn pending_intents(recent: &[Landed], listed: Vec<(String, u64)>) -> Vec<String> {
+fn pending_intents(branch: &str, recent: &[Landed], listed: Vec<(String, u64)>) -> Vec<String> {
+    let prefix = intent_prefix(branch);
     let landed: HashSet<&str> = recent.iter().map(|l| l.intent.as_str()).collect();
     let now = intent_now();
     let mut pending: Vec<String> = listed
         .into_iter()
         .filter_map(|(k, _)| {
-            k.rsplit('/')
-                .next()
-                .and_then(|f| f.strip_suffix(".json"))
+            // `intents/main/` also lists those of `main/sub`, as `sub/<id>`: not this branch's.
+            k.strip_prefix(&prefix)?
+                .strip_suffix(".json")
+                .filter(|id| !id.contains('/'))
                 .map(str::to_string)
         })
         .filter(|id| {
