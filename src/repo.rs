@@ -2367,9 +2367,35 @@ impl Repo {
         let id = intent_id();
         let key = intent_key(&req.branch, &id);
         let mine = Intent::new(&id, req.base, &req.delta, relocs, fields);
-        self.store
-            .put(&key, Bytes::from(serde_json::to_vec(&mine)?))
-            .await?;
+        let landed = async {
+            self.store
+                .put(&key, Bytes::from(serde_json::to_vec(&mine)?))
+                .await?;
+            self.await_landing(req, &mine, base_root, started, pages_written, checked)
+                .await
+        }
+        .await;
+        if landed.is_err() {
+            // Withdraw before the lease goes: nothing else keeps the objects the intent names
+            // from gc, and a caller told of a failure should not see the commit land later
+            // (barring a combiner that read the intent in the last instant).
+            let _ = self.store.delete(&key).await;
+        }
+        landed
+    }
+
+    /// Poll the branch, combining when it is this writer's turn, until the intent `mine` has
+    /// landed or cannot.
+    async fn await_landing(
+        &self,
+        req: &CommitRequest,
+        mine: &Intent,
+        base_root: Hash,
+        started: std::time::Instant,
+        pages_written: usize,
+        checked: Option<Hash>,
+    ) -> Result<CommitOutcome> {
+        let id = &mine.id;
         let mut attempts = DIRECT_ATTEMPTS;
         let prefix = intent_prefix(&req.branch);
         // The head as last seen, and since when: a designated combiner that stops making
@@ -2380,11 +2406,10 @@ impl Repo {
             let (head, listed) =
                 tokio::try_join!(self.read_ref_value(&req.branch), self.store.list(&prefix))?;
             let Some((head, version)) = head else {
-                let _ = self.store.delete(&key).await;
                 bail!("branch {} does not exist", req.branch);
             };
-            if let Some(landed) = head.recent.iter().find(|l| l.intent == id) {
-                let _ = self.store.delete(&key).await;
+            if let Some(landed) = head.recent.iter().find(|l| l.intent == *id) {
+                let _ = self.store.delete(&intent_key(&req.branch, id)).await;
                 return self
                     .landed_outcome(
                         landed.commit,
@@ -2399,17 +2424,9 @@ impl Repo {
                     .await;
             }
             // My change must still apply to the head.
-            if let Err(e) = self
-                .check_disjoint(&req.branch, base_root, Some(head.commit), &req.delta)
-                .await
-            {
-                let _ = self.store.delete(&key).await;
-                return Err(e);
-            }
+            self.check_disjoint(&req.branch, base_root, Some(head.commit), &req.delta)
+                .await?;
             if started.elapsed() >= COMMIT_DEADLINE {
-                // Withdraw first, so the intent cannot land after we report failure (barring a
-                // combiner that read it in the last instant: see `INTENT_MAX_AGE`).
-                let _ = self.store.delete(&key).await;
                 bail!(
                     "gave up after {attempts} attempts in {:?}: {} did not accept the commit",
                     started.elapsed(),
@@ -2445,11 +2462,11 @@ impl Repo {
                 }
             }
             match self
-                .combine(&req.branch, head, &version, listed, &mine)
+                .combine(&req.branch, head, &version, listed, mine)
                 .await?
             {
                 Some((tip, version, recent, lineage)) => {
-                    let commit = recent.iter().find(|l| l.intent == id).map(|l| l.commit);
+                    let commit = recent.iter().find(|l| l.intent == *id).map(|l| l.commit);
                     if let Some(commit) = commit {
                         return self
                             .landed_outcome(
