@@ -52,6 +52,11 @@ pub enum Cas {
     Conflict,
 }
 
+/// An object that a read needs is not in the store.
+#[derive(Debug, thiserror::Error)]
+#[error("object not found: {0}")]
+pub struct NotStoredError(pub String);
+
 /// Request counters, so callers can report cost (requests drive object-store cost).
 #[derive(Default, Debug)]
 pub struct Stats {
@@ -286,7 +291,7 @@ impl Store {
         self.get_opt(key)
             .await?
             .map(|(b, _)| b)
-            .ok_or_else(|| anyhow!("object not found: {key}"))
+            .ok_or_else(|| NotStoredError(key.to_string()).into())
     }
 
     pub async fn get_owned(&self, key: String) -> Result<Bytes> {

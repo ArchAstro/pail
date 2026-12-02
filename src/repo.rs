@@ -24,7 +24,7 @@ use crate::pack::{
     CHUNK_THRESHOLD, INLINE_MAX, PACK_MAX, PackBuilder, chunk_key, chunk_spans, decode_blob,
     encode_blob, pack_key,
 };
-use crate::store::{Cas, Store, Version};
+use crate::store::{Cas, NotStoredError, Store, Version};
 use serde::{Deserialize, Serialize};
 
 /// Requests in flight per operation (manifest pages, uploads). File contents are fetched
@@ -2401,6 +2401,8 @@ impl Repo {
         // The head as last seen, and since when: a designated combiner that stops making
         // progress is taken over.
         let mut last_seen: Option<(Hash, std::time::Instant)> = None;
+        // The objects of others' intents found in the store (see `combine`).
+        let mut stored = HashSet::new();
         loop {
             attempts += 1;
             let (head, listed) =
@@ -2462,7 +2464,7 @@ impl Repo {
                 }
             }
             match self
-                .combine(&req.branch, head, &version, listed, mine)
+                .combine(&req.branch, head, &version, listed, mine, &mut stored)
                 .await?
             {
                 Some((tip, version, recent, lineage)) => {
@@ -2520,6 +2522,12 @@ impl Repo {
     /// One combining round: land every pending intent on `head`. Some(the new tip, its version,
     /// recent list and lineage) when this swap won, None when another writer moved the ref
     /// first.
+    ///
+    /// An intent can outlive its writer's lease (it crashed, or could not withdraw), and only
+    /// that lease kept gc from the objects the intent names. So another's intent lands only if
+    /// they are all stored, and its base too; else its writer is dead and it is skipped. They
+    /// are looked for under this writer's own lease, so they stay until the swap (a lease gone
+    /// stale refuses it), and what is found, `stored`, need not be looked for again.
     async fn combine(
         &self,
         branch: &str,
@@ -2527,6 +2535,7 @@ impl Repo {
         version: &Version,
         listed: Vec<(String, u64)>,
         mine: &Intent,
+        stored: &mut HashSet<String>,
     ) -> Result<Option<(Hash, Version, Vec<Landed>, Lineage)>> {
         let mut pending = pending_intents(branch, &head.recent, listed);
         if !pending.contains(&mine.id) {
@@ -2550,7 +2559,9 @@ impl Repo {
                         return Ok::<_, anyhow::Error>(Some(mine.clone()));
                     }
                     Ok(match self.store.get_opt(&intent_key(branch, id)).await? {
-                        Some((b, _)) => serde_json::from_slice::<Intent>(&b).ok(),
+                        Some((b, _)) => serde_json::from_slice::<Intent>(&b)
+                            .ok()
+                            .filter(|i| i.id == *id),
                         None => None,
                     })
                 })
@@ -2558,25 +2569,55 @@ impl Repo {
             PARALLELISM,
         );
         let (intents, ()): (Vec<Option<Intent>>, ()) = tokio::try_join!(read, warm)?;
+        // One that does not decode is skipped too: its writer's to report.
+        let intents: Vec<(Intent, Delta, Vec<Reloc>)> = intents
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                let (delta, relocs) = (i.delta().ok()?, i.relocs().ok()?);
+                Some((i, delta, relocs))
+            })
+            .collect();
+        let others = intents.iter().filter(|(i, ..)| i.id != mine.id);
+        let unseen: HashSet<String> = others
+            .flat_map(|(_, delta, relocs)| named_objects(delta, relocs))
+            .filter(|k| !stored.contains(k))
+            .collect();
+        let found = run_unordered(
+            unseen
+                .into_iter()
+                .map(|k| async move { Ok(self.store.size(&k).await?.map(|_| k)) })
+                .collect(),
+            PARALLELISM,
+        )
+        .await?;
+        stored.extend(found.into_iter().flatten());
         let mut parent = head.commit;
         let mut prepared = vec![];
         let mut batch: Vec<Landed> = vec![];
-        for intent in intents.into_iter().flatten() {
-            let delta = intent.delta()?;
+        for (intent, mut delta, relocs) in intents {
+            let other = intent.id != mine.id;
+            if other && !named_objects(&delta, &relocs).all(|k| stored.contains(&k)) {
+                combine_trace(|| format!("skip {} (its objects are gone)", intent.id));
+                continue;
+            }
             // An intent whose paths changed since its base is skipped: its writer sees the
             // conflict itself.
-            let base_root = self.root_of(intent.base).await?;
-            if let Err(e) = self
-                .check_disjoint(branch, base_root, Some(parent), &delta)
-                .await
-            {
-                if e.downcast_ref::<ConflictError>().is_none() {
+            let applies = async {
+                let base_root = self.root_of(intent.base).await?;
+                self.check_disjoint(branch, base_root, Some(parent), &delta)
+                    .await
+            };
+            if let Err(e) = applies.await {
+                let base_gone = other && e.downcast_ref::<NotStoredError>().is_some();
+                if !base_gone && e.downcast_ref::<ConflictError>().is_none() {
                     return Err(e);
                 }
                 combine_trace(|| {
                     format!(
-                        "skip {} (conflict) base {:?} parent {}",
+                        "skip {} ({}) base {:?} parent {}",
                         intent.id,
+                        if base_gone { "base gone" } else { "conflict" },
                         intent.base.map(|h| h.short()),
                         parent.short()
                     )
@@ -2585,8 +2626,6 @@ impl Repo {
             }
             let mut fields = intent.fields.to_fields();
             fields.meta.insert("pail.intent".into(), intent.id.clone());
-            let relocs = intent.relocs()?;
-            let mut delta = delta;
             if !relocs.is_empty() {
                 let root = self.root_of(Some(parent)).await?;
                 let kept = self.kept_relocs(root, &relocs, &delta).await?;
@@ -2703,6 +2742,16 @@ fn pending_intents(branch: &str, recent: &[Landed], listed: Vec<(String, u64)>) 
         .collect();
     pending.sort();
     pending
+}
+
+/// The packs and chunks that a change's entries name, relocated ones included.
+fn named_objects<'a>(delta: &'a Delta, relocs: &'a [Reloc]) -> impl Iterator<Item = String> + 'a {
+    let entries = delta.values().flatten().chain(relocs.iter().map(|r| &r.to));
+    entries.flat_map(|e| match &e.loc {
+        Loc::Pack { pack, .. } => vec![pack_key(pack)],
+        Loc::Chunks(chunks) => chunks.iter().map(|c| chunk_key(&c.hash)).collect(),
+        Loc::Inline(_) | Loc::Unresolved => vec![],
+    })
 }
 
 fn intent_prefix(branch: &str) -> String {

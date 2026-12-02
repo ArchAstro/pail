@@ -4,6 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use pail::hash::Hash;
 use pail::manifest::{Entry, Kind, Loc, Page, encode_page};
+use pail::pack::CHUNK_THRESHOLD;
 use pail::repo::{CommitOptions, CommitRequest, ConflictError, Delta, FileInput, KnownHead, Repo};
 use pail::store::Store;
 use rand::rngs::StdRng;
@@ -715,6 +716,99 @@ async fn leave_intent(repo: &Repo, branch: &str, base: Option<Hash>, delta: &Del
         .await
         .unwrap();
     key
+}
+
+/// The files at `branch`'s head, each read back from the store by a fresh client.
+async fn read_back(url: &str, branch: &str) -> anyhow::Result<Vec<String>> {
+    let repo = Repo::with_store(Store::open(url)?, None);
+    let (tip, _) = repo.read_ref(branch).await?.unwrap();
+    let entries = repo.entries(repo.commit_obj(&tip).await?.root).await?;
+    repo.read_files(&entries).await?;
+    Ok(entries.into_iter().map(|e| e.path).collect())
+}
+
+/// An intent can outlive its writer's lease, and then gc may delete what it names. Such an
+/// intent does not land, and does not fail the writers that find it; one whose objects are
+/// all there still lands.
+#[tokio::test]
+async fn an_intent_whose_objects_are_gone_does_not_land() {
+    let packed = "p".repeat(5000);
+    let chunked = "c".repeat(CHUNK_THRESHOLD);
+    for (gone, content) in [
+        ("nothing", packed.as_str()),
+        ("packs/", &packed),
+        ("chunks/", &chunked),
+        ("commits/", "small"),
+        ("pages/", "small"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().join("bucket").display());
+        let client = || Repo::with_store(Store::open(&url).unwrap(), None);
+        let dead = client();
+        let d0 = put_files(&dead, &[("seed.txt", "s")]).await;
+        let c0 = dead.commit(req("main", None, d0, "init")).await.unwrap();
+        // The dead writer's base is on no branch any more.
+        let d1 = put_files(&dead, &[("side.txt", "s")]).await;
+        dead.create_branch("side", c0.commit).await.unwrap();
+        let base = dead
+            .commit(req("side", Some(c0.commit), d1, "side"))
+            .await
+            .unwrap()
+            .commit;
+        dead.delete_branch("side").await.unwrap();
+        let delta = put_files(&dead, &[("dead.txt", content)]).await;
+        leave_intent(&dead, "main", Some(base), &delta).await;
+        match gone {
+            "nothing" => {}
+            "commits/" | "pages/" => {
+                let key = match gone {
+                    "commits/" => format!("commits/{}", base.hex()),
+                    _ => format!("pages/{}", dead.commit_obj(&base).await.unwrap().root.hex()),
+                };
+                dead.store.delete(&key).await.unwrap();
+            }
+            _ => {
+                let (key, _) = dead.store.list(gone).await.unwrap().pop().unwrap();
+                dead.store.delete(&key).await.unwrap();
+            }
+        }
+
+        let alive = client();
+        let d = put_files(&alive, &[("mine.txt", "m")]).await;
+        alive
+            .commit(req("main", Some(c0.commit), d, "mine"))
+            .await
+            .unwrap_or_else(|e| panic!("{gone} gone: the live writer failed: {e:#}"));
+
+        let files = read_back(&url, "main")
+            .await
+            .unwrap_or_else(|e| panic!("{gone} gone: the branch does not read back: {e:#}"));
+        let want: &[&str] = match gone {
+            "nothing" => &["dead.txt", "mine.txt", "seed.txt"],
+            _ => &["mine.txt", "seed.txt"],
+        };
+        assert_eq!(files, want, "{gone} gone");
+    }
+}
+
+/// An intent that cannot be read is its writer's to report: it does not fail others.
+#[tokio::test]
+async fn an_unreadable_intent_does_not_fail_others() {
+    let (_d, repo) = temp_repo();
+    let d0 = put_files(&repo, &[("seed.txt", "s")]).await;
+    let c0 = repo.commit(req("main", None, d0, "init")).await.unwrap();
+    let key = leave_intent(&repo, "main", None, &Delta::new()).await;
+    let (data, _) = repo.store.get_opt(&key).await.unwrap().unwrap();
+    let mut intent: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    intent["puts"] = "00".into();
+    repo.store
+        .put(&key, Bytes::from(intent.to_string()))
+        .await
+        .unwrap();
+    let d = put_files(&repo, &[("mine.txt", "m")]).await;
+    repo.commit(req("main", Some(c0.commit), d, "mine"))
+        .await
+        .unwrap();
 }
 
 /// A writer whose combining fails withdraws its intent before its lease goes: after that
