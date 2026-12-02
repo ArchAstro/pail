@@ -560,18 +560,20 @@ from the Rust harness:
 - It checks more of the objects: an entry's range must be that blob in the pack it names, a
   ref's `root` and `generation` those of its commit, a commit's generation the number below it.
 
-What no scenario makes a Go writer do, though `lease_test.go` and `combine_test.go` do: get the
-reply to a refresh after its lease went stale, meet a gc lease of exactly `TTL`, commit or
-combine on a ref that has landed intents (carrying `recent` on), recheck an unanswered swap
-after a second rewrite, find its lease stale again at the next poll, and combine an intent
-that has relocations or whose objects are gone. `crash`, `giveUp` and combining though not the
-oldest are in no scenario. One thing differs on purpose: where a pending intent's base is gone,
-`gatherNext` fails the round and Go skips the intent (its writer is dead). No scenario has that
-either.
+What no scenario makes a Go writer do, so that only Go's own tests check it:
 
-Nothing in Go tests a refresh that gets no reply (it must not count), a batch landing on a
-rewritten branch (it must keep the lineage), a recheck that meets a rewrite older than the
-commit's attempt, or a relocation of a file that the head has in another pack by then.
+- `lease_test.go`: get the reply to a refresh after its lease went stale, or none at all
+  (`TestUnansweredRefreshDoesNotCount`); meet a gc lease of exactly `TTL`.
+- `combine_test.go`: commit or combine on a ref that has landed intents (carrying `recent` on);
+  land a batch on a rewritten branch (`TestCombineKeepsTheLineage`); recheck an unanswered swap
+  after a second rewrite, or with a record older than its attempt
+  (`TestUnansweredSwapIgnoresOlderRewrites`); find its lease stale again at the next poll;
+  combine an intent whose objects are gone, or that has relocations, also of a file that the
+  head has in another pack by then (`TestSoftRelocationOfAMovedFile`).
+
+`crash`, `giveUp` and combining though not the oldest are in no scenario. One thing differs on
+purpose: where a pending intent's base is gone, `gatherNext` fails the round and Go skips the
+intent (its writer is dead). No scenario has that either.
 
 ## What it found
 

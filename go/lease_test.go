@@ -186,6 +186,85 @@ func TestRefreshCountsFromItsSend(t *testing.T) {
 	}
 }
 
+// refresherClock lets a test decide when the refresher sleeps and wakes.
+type refresherClock struct {
+	*testClock
+	asleep, wake chan struct{}
+}
+
+func (c *refresherClock) Sleep(ctx context.Context, d time.Duration) error {
+	if d < leaseTTL/3 {
+		return c.testClock.Sleep(ctx, d)
+	}
+	select {
+	case c.asleep <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-c.wake:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// A refresh that got no reply does not count, landed or not: the writer goes stale as if it
+// had sent none.
+func TestUnansweredRefreshDoesNotCount(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		landed bool
+	}{{"reply lost", true}, {"never arrived", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newTestBucket(t)
+			base := mustCommit(t, b.repo(nil), "main", Hash{}, nil)
+			clk := &refresherClock{b.clock, make(chan struct{}), make(chan struct{})}
+			var leasePuts, refreshes int
+			slow := false
+			var r *Repo
+			r = b.repo(func(q request) error {
+				switch {
+				case q.is("put", locksPrefix):
+					if !q.done {
+						leasePuts++
+					}
+					if leasePuts > 1 && q.done == tc.landed {
+						refreshes++
+						return errLost
+					}
+				case !q.done && q.is("put", "commits/") && !slow:
+					slow = true
+					l := r.leases.current
+					was := l.refreshedAt()
+					<-clk.asleep
+					clk.advance(leaseTTL / 3)
+					clk.wake <- struct{}{}
+					<-clk.asleep // it has seen the refresh fail
+					if got := l.refreshedAt(); got != was {
+						t.Errorf("refreshed at %s by a refresh without a reply, want still %s", got, was)
+					}
+					clk.advance(leaseTTL/2 - leaseTTL/3 + time.Second)
+				case q.is("put", "refs/"):
+					t.Error("a stale writer sent a swap")
+				}
+				return nil
+			})
+			r.clock = clk
+
+			err := writes["CommitChanges"](t.Context(), r, base)
+
+			if !errors.Is(err, errLeaseStale) {
+				t.Errorf("err %v, want a stale lease", err)
+			}
+			if refreshes != 1 {
+				t.Errorf("%d refreshes went unanswered, want 1", refreshes)
+			}
+			b.wantEmpty(t, locksPrefix)
+		})
+	}
+}
+
 // The lease is taken before the first read and released after the last request.
 func TestLeaseSpansTheWholeWrite(t *testing.T) {
 	eachWrite(t, func(t *testing.T, b *testBucket, base Hash, write func(context.Context, *Repo, Hash) error) {
