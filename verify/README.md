@@ -997,13 +997,16 @@ so a reused file keeps its reused location through combining.
   path written to the content it has) never reuses. `Intent.reuse` is the client's: a round's
   commit for the intent names the reused pack for those paths and its writer's pack for the
   rest (`Entry.reuse`). Rewrites and landing copy the original's entries (packs section).
-- Why only a reachable base: a working copy's base is what it read from the branch, which
-  gc marks (the ref's history, and every record's tips), so its packs and chunks stay. A
-  stored but unreachable base (a writer's abandoned commit) could in principle be young while
-  the older pack or chunk its page names is gone, and reusing from it would name a missing
-  object. No working copy has such a base, and the restriction is not needed for the
-  properties as far as simulation shows (20,000 runs of 100 steps without it: no violation).
-  The harness applies it by marking, as gc does.
+- Why only a reachable base: a base on the branch (or in a record) is marked by gc, so its
+  packs and chunks stay. A working copy can have another: its branch was deleted and created
+  again without the base, gc collected it, and the working copy still has its tree cached. The
+  model deletes no branch, so it has no such base, and it missed that a commit reusing from one
+  named a pack that was gone. `commit_opts` now looks for what a commit reuses, under its lease,
+  unless it saw the base at the head under that lease or its swap from a remembered head wins
+  (`check_reused`); if any is gone, `Worktree::commit` stores all the content again. Only Rust's
+  and Go's own tests check this (`content_of_a_collected_base_is_stored_again` in
+  `tests/cli.rs`, `TestReuseFromACollectedBase`). The harness applies the restriction by
+  marking, as gc does.
 - Checked by `packsAreStored`, `relocateKeepsContent`, `chunksAreStored` and the scenarios:
   `reuseNamesTheBasePackRun` (a copy of a big file names the base's pack and stores none),
   `reuseSurvivesAReplayRun` (the writer's replay on a newer head keeps the base's pack for

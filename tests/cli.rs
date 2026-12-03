@@ -136,6 +136,60 @@ fn end_to_end_workflow() {
     assert!(pail(&c, &["status"]).contains("clean"));
 }
 
+/// A working copy whose base was on a branch that is deleted, created again and collected
+/// since still has the base's tree cached. A commit that copies a file of it must not name
+/// the content where it was: it stores it again.
+#[test]
+fn content_of_a_collected_base_is_stored_again() {
+    for (kind, content) in [
+        ("packs", "p".repeat(5000)),
+        ("chunks", "c".repeat(pail::pack::CHUNK_THRESHOLD)),
+    ] {
+        // An intent pending on the new branch sends the commit straight to combining.
+        for pending in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let t = std::fs::canonicalize(tmp.path()).unwrap();
+            let store = format!("file://{}", t.join("bucket").display());
+            pail(&t, &["init", &store]);
+            pail(&t, &["clone", &store, "a"]);
+            pail(&t, &["clone", &store, "b"]);
+            let (a, b) = (t.join("a"), t.join("b"));
+            pail(&a, &["switch", "-c", "topic"]);
+            write(&a.join("f"), &content);
+            pail(&a, &["add", "f"]);
+            pail(&a, &["commit", "-m", "f"]);
+
+            pail(&b, &["branch", "-d", "topic"]);
+            pail(&b, &["switch", "-c", "topic"]);
+            write(&b.join("other"), "o");
+            pail(&b, &["add", "other"]);
+            pail(&b, &["commit", "-m", "other"]);
+            pail(&b, &["gc", "--grace-hours", "0"]);
+            let objects = std::fs::read_dir(t.join("bucket").join(kind));
+            assert_eq!(objects.map_or(0, |d| d.count()), 0, "gc left {kind}");
+
+            if pending {
+                let made = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap();
+                let id = format!("{:020}-deadbeef", made.as_nanos());
+                write(
+                    &t.join(format!("bucket/intents/topic/{id}.json")),
+                    "not an intent",
+                );
+            }
+            write(&a.join("g"), &content);
+            pail(&a, &["add", "g"]);
+            pail(&a, &["commit", "-m", "copy"]);
+
+            pail(&t, &["clone", "-b", "topic", &store, "c"]);
+            let read = std::fs::read_to_string(t.join("c/g")).unwrap();
+            assert!(read == content, "{kind}, pending {pending}: g reads back");
+            assert!(!t.join("c/f").exists());
+        }
+    }
+}
+
 #[test]
 fn gc_removes_only_unreachable() {
     let tmp = tempfile::tempdir().unwrap();

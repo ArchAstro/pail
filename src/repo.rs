@@ -271,6 +271,15 @@ pub struct HeadMovedError {
     pub branch: String,
 }
 
+/// Raised by a commit whose delta names stored content (a [`Repo::prepare_files`] `reuse` of
+/// its base's) that is gone: the base is on no branch any more and gc collected it. Nothing
+/// was published. A caller that has the content prepares it again with nothing to reuse.
+#[derive(Debug, thiserror::Error)]
+#[error("content the commit reuses is no longer stored: {key}")]
+pub struct ReusedGoneError {
+    pub key: String,
+}
+
 /// Raised when a branch is not at the commit the caller meant to act on (`land --expect-tip`):
 /// it moved after the caller judged that commit.
 #[derive(Debug, thiserror::Error)]
@@ -2102,6 +2111,13 @@ impl Repo {
         // A publish check (a pre-publish hook) must see what is published, so it reads the
         // ref first rather than swapping blind from a remembered head.
         let known_head = known_head.filter(|_| check.is_none());
+        // What the delta names and this commit does not store itself. It is there if the base
+        // is seen at the head under this lease; a remembered head shows that only when its
+        // swap wins. Else it is looked for, once: the lease keeps what is found.
+        let own: HashSet<&str> = uploads.iter().map(|u| u.key.as_str()).collect();
+        let mut reused: HashSet<String> = named_objects(&req.delta, &relocs)
+            .filter(|k| !own.contains(k.as_str()))
+            .collect();
         let mut uploads = Some(uploads);
         let mut checked: Option<Hash> = None;
         let base_root = self.root_of(req.base).await?;
@@ -2124,16 +2140,20 @@ impl Repo {
             1
         };
         for attempt in 1..=direct_attempts {
+            let mut remembered = false;
             let head: Option<(RefValue, Version)> = match &known_head {
-                Some(k) if attempt == 1 && Some(k.commit) == req.base => Some((
-                    RefValue {
-                        commit: k.commit,
-                        recent: k.recent.clone(),
-                        lineage: k.lineage.clone(),
-                        ..Default::default()
-                    },
-                    k.version.clone(),
-                )),
+                Some(k) if attempt == 1 && Some(k.commit) == req.base => {
+                    remembered = true;
+                    Some((
+                        RefValue {
+                            commit: k.commit,
+                            recent: k.recent.clone(),
+                            lineage: k.lineage.clone(),
+                            ..Default::default()
+                        },
+                        k.version.clone(),
+                    ))
+                }
                 _ => self.read_ref_value(&req.branch).await?,
             };
             if head.is_none() && req.base.is_some() {
@@ -2156,6 +2176,9 @@ impl Repo {
                 // Someone else committed since our base. Replay only if paths are disjoint.
                 self.check_disjoint(&req.branch, base_root, parent, &req.delta)
                     .await?;
+                self.check_reused(std::mem::take(&mut reused)).await?;
+            } else if !remembered {
+                reused.clear();
             }
             // The soft relocations that still apply on this head ride along with the delta.
             let soft = if relocs.is_empty() {
@@ -2286,6 +2309,7 @@ impl Repo {
             }
             .into());
         }
+        self.check_reused(reused).await?;
         self.commit_combining(
             &req,
             &relocs,
@@ -2296,6 +2320,26 @@ impl Repo {
             checked,
         )
         .await
+    }
+
+    /// Fail with [`ReusedGoneError`] unless all of `keys` are stored.
+    async fn check_reused(&self, keys: HashSet<String>) -> Result<()> {
+        let stored = self.stored_of(keys.iter().cloned()).await?;
+        match keys.into_iter().find(|k| !stored.contains(k)) {
+            Some(key) => Err(ReusedGoneError { key }.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Those of `keys` that are stored.
+    async fn stored_of(&self, keys: impl Iterator<Item = String>) -> Result<HashSet<String>> {
+        let found = run_unordered(
+            keys.map(|k| async move { Ok(self.store.size(&k).await?.map(|_| k)) })
+                .collect(),
+            PARALLELISM,
+        )
+        .await?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     /// The relocations of `relocs` that still apply on the tree `parent_root`: the path is
@@ -2583,15 +2627,7 @@ impl Repo {
             .flat_map(|(_, delta, relocs)| named_objects(delta, relocs))
             .filter(|k| !stored.contains(k))
             .collect();
-        let found = run_unordered(
-            unseen
-                .into_iter()
-                .map(|k| async move { Ok(self.store.size(&k).await?.map(|_| k)) })
-                .collect(),
-            PARALLELISM,
-        )
-        .await?;
-        stored.extend(found.into_iter().flatten());
+        stored.extend(self.stored_of(unseen.into_iter()).await?);
         let mut parent = head.commit;
         let mut prepared = vec![];
         let mut batch: Vec<Landed> = vec![];
