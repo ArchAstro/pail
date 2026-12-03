@@ -1200,7 +1200,8 @@ impl Worktree {
         }
         // Content already in the store (moves, reverts to the base version) is reused. The
         // files' objects are stored with the commit's own, in one wave.
-        let reuse = base.values().map(|e| (e.hash, e.loc.clone())).collect();
+        let mut reuse: HashMap<Hash, Loc> =
+            base.values().map(|e| (e.hash, e.loc.clone())).collect();
         let cfg = crate::config::Config::load(Some(&self.local.dir));
         // Amortized compaction: when the base's files sit in many small packs, move a bounded
         // part of them into the pack this commit uploads anyway (clean local files only).
@@ -1226,10 +1227,6 @@ impl Worktree {
                 .await?
             }
         };
-        let (entries, relocs, uploads) = self.repo.prepare_files_moving(&inputs, &reuse, &moving);
-        for e in entries {
-            delta.insert(e.path.clone(), Some(e));
-        }
         let who = cfg.identity("author")?;
         let date = now_date();
         let pre_publish = |p: &crate::repo::Publish| -> Result<()> {
@@ -1244,37 +1241,51 @@ impl Worktree {
             } else {
                 None
             };
-        let out = self
-            .repo
-            .commit_opts(
-                CommitRequest {
-                    branch: self.head.branch.clone(),
-                    base: self.head.base,
-                    delta,
-                    author: who,
-                    author_date: date.clone(),
-                    committer: cfg.identity("committer")?,
-                    committer_date: date,
-                    message: message.clone(),
-                    meta: BTreeMap::new(),
-                },
-                crate::repo::CommitOptions {
-                    exact_base: false,
-                    relocs,
-                    check,
-                    uploads,
-                    known_head: match (&self.head.known, self.head.base) {
-                        (Some(k), Some(base)) => Some(crate::repo::KnownHead {
-                            commit: base,
-                            version: k.version.clone(),
-                            recent: k.recent.clone(),
-                            lineage: self.head.lineage.clone(),
-                        }),
-                        _ => None,
+        let out = loop {
+            let (entries, relocs, uploads) =
+                self.repo.prepare_files_moving(&inputs, &reuse, &moving);
+            for e in entries {
+                delta.insert(e.path.clone(), Some(e));
+            }
+            let committed = self
+                .repo
+                .commit_opts(
+                    CommitRequest {
+                        branch: self.head.branch.clone(),
+                        base: self.head.base,
+                        delta: delta.clone(),
+                        author: who.clone(),
+                        author_date: date.clone(),
+                        committer: cfg.identity("committer")?,
+                        committer_date: date.clone(),
+                        message: message.clone(),
+                        meta: BTreeMap::new(),
                     },
-                },
-            )
-            .await?;
+                    crate::repo::CommitOptions {
+                        exact_base: false,
+                        relocs,
+                        check,
+                        uploads,
+                        known_head: match (&self.head.known, self.head.base) {
+                            (Some(k), Some(base)) => Some(crate::repo::KnownHead {
+                                commit: base,
+                                version: k.version.clone(),
+                                recent: k.recent.clone(),
+                                lineage: self.head.lineage.clone(),
+                            }),
+                            _ => None,
+                        },
+                    },
+                )
+                .await;
+            match committed {
+                // The base left its branch and was collected: store all the content again.
+                Err(e) if !reuse.is_empty() && e.is::<crate::repo::ReusedGoneError>() => {
+                    reuse.clear()
+                }
+                done => break done?,
+            }
+        };
         // The branch may have advanced under us (replayed commit). Bring in others' changes.
         let old_base = self.head.base;
         let landed_parent = self.repo.commit_obj(&out.commit).await?.parent;
