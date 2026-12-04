@@ -832,6 +832,96 @@ func putWithRelocs(t *testing.T, r *Repo, in *intent) {
 	}
 }
 
+// One request of a commit fails, whichever it is: the context is cancelled before it or after
+// it, its reply is lost, or it never arrives. The call leaves no lease and no intent, reports
+// success only for a commit on the branch, reports no conflict with itself, and lands the
+// change at most once.
+func TestAnyRequestMayFail(t *testing.T) {
+	boom := errors.New("boom")
+	for _, contended := range []bool{false, true} {
+		for _, fault := range []string{"cancelled before", "cancelled after", "lost request", "lost reply"} {
+			for n := 1; ; n++ {
+				b := newTestBucket(t)
+				setup := b.repo(nil)
+				base := mustCommit(t, setup, "main", Hash{}, edit("old", "old"))
+				if contended {
+					mustCommit(t, setup, "main", base, edit("other", "other"))
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				rivals := 0
+				lose := func(request) error { return nil }
+				if contended {
+					lose = losing(2, b.rival(t, &rivals))
+				}
+				var mu sync.Mutex
+				requests, hit := 0, ""
+				r := b.repo(func(q request) error {
+					if err := lose(q); err != nil {
+						return err
+					}
+					if q.done != (fault == "cancelled after" || fault == "lost reply") {
+						return nil
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if requests++; requests != n {
+						return nil
+					}
+					hit = q.op + " " + q.key
+					if strings.HasPrefix(fault, "cancelled") {
+						cancel()
+						return nil
+					}
+					return boom
+				})
+				r.commitDeadline = time.Second
+				id, err := r.CommitChanges(ctx, "main", base, map[string]FileEdit{
+					"mine": write("mine"), "packed": write(strings.Repeat("packed ", 50)),
+				}, testFields)
+				cancel()
+				what := fmt.Sprintf("contended %v, request %d (%s) %s", contended, n, hit, fault)
+				if hit == "" && err == nil {
+					if n < 6 {
+						t.Fatalf("%s: a commit of %d requests", what, n)
+					}
+					break
+				}
+				if errors.Is(err, ErrConflict) {
+					t.Errorf("%s: %v", what, err)
+				}
+				log, _ := history(t, setup)
+				landed := 0
+				for _, e := range log {
+					changes, cerr := ParseChanges(e.Commit.Changes)
+					if cerr != nil {
+						t.Fatal(cerr)
+					}
+					if _, mine := changes["mine"]; mine {
+						landed++
+						if err == nil && e.ID != id {
+							t.Errorf("%s: returned %s, landed as %s", what, id.Short(), e.ID.Short())
+						}
+					}
+				}
+				if landed > 1 || err == nil && landed != 1 {
+					t.Errorf("%s: landed %d times, error %v", what, landed, err)
+				}
+				files(t, setup, head(t, setup, "main"))
+				for _, prefix := range []string{"intents/", "locks/"} {
+					left := b.keys(t, prefix)
+					if hit == "put refs/main" && prefix == "intents/" && err == nil {
+						continue // a batch that landed unanswered leaves its intents (batchSwapLostRun)
+					}
+					// A delete that never arrives leaves what it was for, until it is too old to count.
+					if len(left) > 0 && hit != "delete "+left[0] {
+						t.Errorf("%s: left behind %v", what, left)
+					}
+				}
+			}
+		}
+	}
+}
+
 // Many writers on one branch, some sharing a Repo: every change lands once, in one line, and
 // nothing is left behind.
 func TestContendedWritersLoseNothing(t *testing.T) {
