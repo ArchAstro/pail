@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -327,6 +328,79 @@ func TestPailReadsWhatGoWrote(t *testing.T) {
 	for p := range contents {
 		if !strings.Contains(stat, "A\t"+p) {
 			t.Fatalf("pail show is missing %s:\n%s", p, stat)
+		}
+	}
+}
+
+// The same edits on the same base make the same tree, whoever commits them: Rust rebuilds the
+// leaves an edit touches, Go all of them. (Packed files are left out: packs of two zstd
+// encoders differ.) And each side's commits show the other what changed.
+func TestBothCommitTheSameTree(t *testing.T) {
+	pailBin(t)
+	dir := t.TempDir()
+	url := "file://" + filepath.Join(dir, "bucket")
+	pail(t, dir, "init", url)
+	pail(t, dir, "clone", url, "wc")
+	wc := filepath.Join(dir, "wc")
+	s, err := store.Open(t.Context(), url, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewRepo(s)
+	if err := r.CreateBranch(t.Context(), "go", head(t, r, "main")); err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	segs := []string{"a", "b", "é", " ", "￿", "\U0001f600", "q\"\\", "sp ace", "\x01", "<&>", "nl\n"}
+	name := func() string {
+		return fmt.Sprintf("%s.d/%s.d/%s%d", segs[rng.IntN(len(segs))], segs[rng.IntN(len(segs))], segs[rng.IntN(len(segs))], rng.IntN(500))
+	}
+	tree := map[string]string{}
+	for round := range 6 {
+		edits := map[string]FileEdit{}
+		for range []int{4000, 1, 30, 1500, 10, 0}[round] {
+			data := strings.Repeat("x", rng.IntN(InlineMax+1))
+			if rng.IntN(1000) == 0 {
+				data = string(noise(ChunkThreshold+rng.IntN(1<<20), rng.Uint64()))
+			}
+			edits[name()] = write(data)
+		}
+		for _, p := range keys(tree) {
+			if _, ok := edits[p]; !ok && (round == 5 || round > 0 && rng.IntN(20) == 0) {
+				edits[p] = FileEdit{Delete: true}
+			}
+		}
+		for p, e := range edits {
+			at := filepath.Join(wc, p)
+			if e.Delete {
+				delete(tree, p)
+				err = os.Remove(at)
+			} else {
+				tree[p] = string(e.Data)
+				if err = os.MkdirAll(filepath.Dir(at), 0o755); err == nil {
+					err = os.WriteFile(at, e.Data, 0o644)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		pail(t, wc, "add", "-A")
+		pail(t, wc, "commit", "-m", "rust")
+		mustCommit(t, r, "go", head(t, r, "go"), edits)
+		var commits [2]*Commit
+		for i, branch := range []string{"main", "go"} {
+			if commits[i], err = r.Commit(t.Context(), head(t, r, branch)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rust, mine := commits[0], commits[1]
+		if rust.Root != mine.Root || rust.Files != mine.Files || rust.Bytes != mine.Bytes || rust.Generation != mine.Generation {
+			t.Fatalf("round %d: Rust's tree %s, %d files, %d bytes, generation %d; Go's %s, %d, %d, %d", round,
+				rust.Root.Short(), rust.Files, rust.Bytes, rust.Generation, mine.Root.Short(), mine.Files, mine.Bytes, mine.Generation)
+		}
+		if !bytes.Equal(rust.Changes, mine.Changes) {
+			t.Fatalf("round %d: the change lists differ:\n%.300s\n%.300s", round, rust.Changes, mine.Changes)
 		}
 	}
 }
