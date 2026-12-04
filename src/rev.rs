@@ -309,7 +309,8 @@ impl Ctx {
                     }
                     return Ok(None);
                 }
-                _ => unreachable!(),
+                // `HEAD~-1`, `HEAD~x`: something other than a step follows.
+                _ => return Ok(None),
             };
             for _ in 0..steps {
                 match self.commit(&h).await?.parent {

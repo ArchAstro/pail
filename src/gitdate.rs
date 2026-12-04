@@ -192,7 +192,9 @@ pub fn format_date(d: GitDate, mode: &DateMode, local: bool) -> String {
                 f.replace("%Z", "")
             };
             let f = f.replace("%z", &tz_str(tz));
-            t.format(&f).to_string()
+            // Lenient: what chrono doesn't know is printed as it is (its Display fails otherwise).
+            let items = chrono::format::StrftimeItems::new_lenient(&f);
+            t.format_with_items(items).to_string()
         }
         DateMode::Human => human(d, t, tz, local),
         _ => {

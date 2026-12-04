@@ -3176,7 +3176,10 @@ fn plant(store: &str, files: &[(&str, pail::manifest::Kind, &str)], deletes: &[&
                 data: data.as_bytes().to_vec().into(),
             })
             .collect();
-        let entries = repo.write_files(&inputs, &Default::default()).await.unwrap();
+        let entries = repo
+            .write_files(&inputs, &Default::default())
+            .await
+            .unwrap();
         let mut delta: pail::repo::Delta = entries
             .into_iter()
             .map(|e| (e.path.clone(), Some(e)))
@@ -3269,7 +3272,11 @@ fn a_hostile_tree_cannot_leave_the_working_copy() {
     plant(&store, &[("d", Symlink, out), ("d/x", File, &big)], &[]);
     let _ = cmd(&t, &["clone", &store, "fresh"]).output().unwrap();
     let _ = cmd(&b, &["sync"]).output().unwrap();
-    plant(&store, &[("d", Symlink, out), ("d/keep", File, "keep")], &[]);
+    plant(
+        &store,
+        &[("d", Symlink, out), ("d/keep", File, "keep")],
+        &[],
+    );
     let _ = cmd(&b, &["sync"]).output().unwrap();
     plant(&store, &[("d/new", File, &big)], &["d/keep", "d/x"]);
     let _ = cmd(&b, &["sync"]).output().unwrap();
@@ -3288,7 +3295,10 @@ fn put_refuses_trees_nobody_can_check_out() {
         files.iter().for_each(|f| args.extend(["--file", f]));
         deletes.iter().for_each(|d| args.extend(["--delete", d]));
         let o = cmd(&t, &args).output().unwrap();
-        (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
     };
     assert!(put(&["d/x=src", "f=src"], &[]).0);
     for bad in [
@@ -3378,7 +3388,14 @@ fn serve(t: &Path) -> (Child, u16) {
     let server = Child(
         cmd(
             t,
-            &["serve", "--store", &root, "--addr", &addr, "--allow-anonymous"],
+            &[
+                "serve",
+                "--store",
+                &root,
+                "--addr",
+                &addr,
+                "--allow-anonymous",
+            ],
         )
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -3465,7 +3482,10 @@ fn commands_at_once_in_one_working_copy() {
     }
     let running: Vec<_> = (0..n)
         .flat_map(|i| {
-            [vec!["add".to_string(), format!("f{i}")], vec!["status".into()]]
+            [
+                vec!["add".to_string(), format!("f{i}")],
+                vec!["status".into()],
+            ]
         })
         .map(|args| {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -3576,7 +3596,11 @@ fn add_and_restore_refuse_paths_that_name_nothing() {
     write(&a.join("real"), "1");
     write(&a.join("x.log"), "ignored");
     std::fs::create_dir(a.join("empty")).unwrap();
-    for bad in [&["add", "reel"][..], &["add", "x.log"], &["add", "real", "reel"]] {
+    for bad in [
+        &["add", "reel"][..],
+        &["add", "x.log"],
+        &["add", "real", "reel"],
+    ] {
         assert!(pail_fails(&a, bad).starts_with("error: "));
         assert_eq!(pail(&a, &["diff", "--staged"]), "");
     }
@@ -3610,7 +3634,10 @@ fn init_leaves_an_existing_repository_alone() {
     let (store, _, _) = pair(&t);
     let err = pail_fails(&t, &["init", &store, "--branch", "trunk"]);
     assert!(err.contains("main"), "{err}");
-    assert_eq!(pail(&t, &["--store", &store, "branch", "--default"]), "main\n");
+    assert_eq!(
+        pail(&t, &["--store", &store, "branch", "--default"]),
+        "main\n"
+    );
     assert!(!pail(&t, &["--store", &store, "branch"]).contains("trunk"));
 
     // No identity: nothing is written.
@@ -3675,8 +3702,14 @@ fn odd_numbers_do_not_reach_gc_or_repack() {
     pail(&a, &["switch", "main"]);
     pail(&a, &["branch", "-d", "gone"]);
     for grace in ["NaN", "-1", "-inf", "inf", "1e300"] {
-        pail_fails(&a, &["gc", "--wait-secs", "5", &format!("--grace-hours={grace}")]);
-        assert_eq!(std::fs::read_dir(t.join("bucket/packs")).unwrap().count(), 1);
+        pail_fails(
+            &a,
+            &["gc", "--wait-secs", "5", &format!("--grace-hours={grace}")],
+        );
+        assert_eq!(
+            std::fs::read_dir(t.join("bucket/packs")).unwrap().count(),
+            1
+        );
     }
     for mb in ["NaN", "-1", "0", "inf"] {
         let mb = format!("--target-mb={mb}");
@@ -3718,7 +3751,12 @@ fn unwritable_output_is_not_a_panic() {
     let (_, a, _) = pair(&t);
     write(&a.join("f"), "no newline");
     pail(&a, &["add", "-A"]);
-    for args in [&["commit", "-m", "f"][..], &["status"], &["branch"], &["--help"]] {
+    for args in [
+        &["commit", "-m", "f"][..],
+        &["status"],
+        &["branch"],
+        &["--help"],
+    ] {
         // A pipe whose reader is gone.
         let (r, w) = std::io::pipe().unwrap();
         drop(r);
@@ -3735,4 +3773,18 @@ fn unwritable_output_is_not_a_panic() {
         assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
         assert!(String::from_utf8_lossy(&o.stderr).starts_with("error: "));
     }
+}
+
+#[test]
+fn odd_revisions_and_date_formats_do_not_panic() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    for rev in ["HEAD~-1", "HEAD~x", "HEAD^-"] {
+        let o = cmd(&a, &["rev-parse", rev]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(128), "{rev}: {err}");
+        assert!(err.contains("unknown revision"), "{rev}: {err}");
+    }
+    let log = pail(&a, &["log", "-1", "--format=%ad", "--date=format:%Y %Q"]);
+    assert!(log.trim_end().ends_with(" %Q"), "{log}");
 }

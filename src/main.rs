@@ -1131,9 +1131,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .split_once('=')
                     .with_context(|| format!("--expect wants PATH=ID or PATH=absent, got {e}"))?;
                 let path = path.trim_matches('/').to_string();
-                if !inputs.iter().any(|i| i.path == path)
-                    && !deletes.contains(&path)
-                {
+                if !inputs.iter().any(|i| i.path == path) && !deletes.contains(&path) {
                     bail!("--expect {path}: not a --file or --delete path");
                 }
                 expects.insert(path, (want != "absent").then(|| want.to_string()));
@@ -2641,8 +2639,7 @@ async fn check_put(
         for (at, _) in i.path.match_indices('/') {
             let dir = &i.path[..at];
             if named.contains(dir)
-                || (!deletes.iter().any(|d| d == dir)
-                    && repo.get_entry(root, dir).await?.is_some())
+                || (!deletes.iter().any(|d| d == dir) && repo.get_entry(root, dir).await?.is_some())
             {
                 bail!("{dir} is a file, so {} can't be one under it", i.path);
             }
