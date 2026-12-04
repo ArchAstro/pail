@@ -380,3 +380,37 @@ func TestEditingWhatReadFileReturnedChangesNoFile(t *testing.T) {
 		t.Fatalf("a is now %q", got["a"])
 	}
 }
+
+// A path cannot be a file and a directory: no working copy could hold the tree, and a clone
+// of one showed the file as deleted.
+func TestAFileAndADirectoryOfOneNameConflict(t *testing.T) {
+	for name, tc := range map[string]struct{ theirs, mine string }{
+		"their file":      {"a", "a/b/c"},
+		"their directory": {"a/b/c", "a"},
+		"in between":      {"a/b", "a/b/c"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newTestRepo(t)
+			base := mustCommit(t, r, "main", Hash{}, edit("a.txt", "x"))
+			theirs := mustCommit(t, r, "main", base, edit(tc.theirs, "x"))
+			_, err := r.CommitChanges(t.Context(), "main", base, edit(tc.mine, "y"), testFields)
+			var c *ConflictError
+			if !errors.As(err, &c) || c.Head != theirs || len(c.Paths) != 1 || c.Paths[0] != tc.theirs {
+				t.Fatalf("on a base before theirs: %v", err)
+			}
+			if _, err := r.CommitChanges(t.Context(), "main", theirs, edit(tc.mine, "y"), testFields); err == nil || errors.Is(err, ErrConflict) {
+				t.Fatalf("on theirs: %v, want an error that is no conflict", err)
+			}
+			both := edit(tc.mine, "y")
+			both[tc.theirs] = write("x")
+			if _, err := r.CommitChanges(t.Context(), "main", base, both, testFields); err == nil {
+				t.Fatal("both in one change were committed")
+			}
+			both[tc.theirs] = FileEdit{Delete: true}
+			id := mustCommit(t, r, "main", theirs, both)
+			if got := files(t, r, id); len(got) != 2 || got[tc.mine] != "y" {
+				t.Fatalf("after replacing one with the other: %v", keys(got))
+			}
+		})
+	}
+}

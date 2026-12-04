@@ -528,7 +528,8 @@ func (c *combiner) baseOf(ctx context.Context, in *intent) (base []Entry, ok boo
 	return base, true, nil
 }
 
-// disjoint reports whether no path of delta changed between two trees' files.
+// disjoint reports whether no path of delta changed between two trees' files, and none is a
+// file where the head has a directory or the other way round.
 func disjoint(delta map[string]*Entry, base, head []Entry) bool {
 	for path := range delta {
 		a, b := find(base, path), find(head, path)
@@ -536,7 +537,8 @@ func disjoint(delta map[string]*Entry, base, head []Entry) bool {
 			return false
 		}
 	}
-	return true
+	_, dir := clash(delta, head)
+	return dir == ""
 }
 
 // withRelocs is in's delta with its relocations that still apply on a tree's files: the

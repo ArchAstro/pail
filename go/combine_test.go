@@ -503,6 +503,11 @@ func TestIntentsThatDoNotLand(t *testing.T) {
 			in.delta, _, _ = prepareFiles(map[string]FileEdit{"dead": write(packed)}, nil)
 			b.putIntent(t, "main", in)
 		}},
+		{"its file is the head's directory", true, func(t *testing.T, b *testBucket, in *intent) {
+			r := b.repo(nil)
+			mustCommit(t, r, "main", head(t, r, "main"), map[string]FileEdit{"dead/x": write("x")})
+			b.putIntent(t, "main", in)
+		}},
 		{"its base is gone", true, func(t *testing.T, b *testBucket, in *intent) {
 			in.base = HashOf([]byte("collected"))
 			b.putIntent(t, "main", in)
@@ -517,8 +522,8 @@ func TestIntentsThatDoNotLand(t *testing.T) {
 			id := mustCommit(t, b.repo(nil), "main", base, edit("mine", "mine"))
 
 			got := files(t, b.repo(nil), id)
-			if len(got) != 1 || got["mine"] != "mine" {
-				t.Errorf("files %v, want mine alone", keys(got))
+			if _, dead := got["dead"]; dead || got["mine"] != "mine" {
+				t.Errorf("files %v, want mine and not dead", keys(got))
 			}
 			if _, landed := history(t, b.repo(nil)); (len(landed) == 1) != tc.join {
 				t.Errorf("landed by intent: %v, want %v", landed, tc.join)
