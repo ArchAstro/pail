@@ -420,6 +420,12 @@ impl Repo {
         self.leases.probe()
     }
 
+    /// Fails unless this client's write lease is still certainly held: call before writing
+    /// anything that makes gc keep what was stored under it ([`crate::lease::Lease::check`]).
+    pub(crate) fn check_lease(&self) -> Result<()> {
+        self.leases.check()
+    }
+
     /// Run `op` holding the write lease.
     async fn with_lease<T>(&self, op: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         // A guard, so that an `op` dropped half-way (a timeout around it) lets go too.
