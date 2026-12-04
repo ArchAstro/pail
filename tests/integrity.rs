@@ -744,6 +744,56 @@ async fn a_create_that_met_another_is_tried_again() {
     );
 }
 
+/// A client that dies while it sends an object to `pail serve` stores nothing. The part that
+/// arrived was stored under the whole object's name, where no later upload replaces it.
+#[tokio::test]
+async fn the_proxy_does_not_store_part_of_an_upload() {
+    use std::io::{Read, Write};
+    let (d, root) = bucket();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let a = addr.clone();
+    // Not on the test's runtime, which would wait for it to end.
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(pail::serve::serve(&root, &a, None, true))
+    });
+    let connect = || loop {
+        match std::net::TcpStream::connect(&addr) {
+            Ok(s) => break s,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let data = vec![b'p'; 5000];
+    let key = format!("packs/{}.pack", Hash::of(&data).hex());
+    let send = |part: &[u8], declared: usize, key: &str| {
+        let mut s = connect();
+        write!(
+            s,
+            "PUT /r/_o/{key} HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        s.write_all(part).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        let _ = s.read_to_string(&mut reply);
+        reply
+    };
+    let file = d.path().join("bucket/r").join(&key);
+    let reply = send(&data[..1000], data.len(), &key);
+    assert!(!file.exists(), "stored part of it: {reply}");
+    // Nor bytes that are not what the name says.
+    let reply = send(&data[..1000], 1000, &key);
+    assert!(!file.exists(), "stored other bytes: {reply}");
+    let reply = send(&data, data.len(), &key);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(std::fs::read(&file).unwrap(), data);
+}
+
 // ---------- local copies ----------
 
 // ---------- trees ----------

@@ -46,9 +46,48 @@ pub fn decode_blob(stored: &[u8], raw_len: u64) -> Result<Vec<u8>> {
     };
     match codec {
         CODEC_RAW => Ok(data.to_vec()),
-        CODEC_ZSTD => Ok(zstd::bulk::decompress(data, raw_len as usize)?),
+        // The buffer is made as large as the entry says the file is: ask for no more than
+        // pail's own blobs need, and let a bigger one (none is) grow as it comes.
+        CODEC_ZSTD if raw_len <= PACK_MAX as u64 => {
+            Ok(zstd::bulk::decompress(data, raw_len as usize)?)
+        }
+        CODEC_ZSTD => decompress(data, raw_len),
         c => bail!("unknown codec {c}"),
     }
+}
+
+/// Whether `data` may be stored at `key`: the bytes of an immutable object hash to its name
+/// (a page's and a chunk's once decompressed). Any other key holds anything.
+pub fn is_object(key: &str, data: &[u8]) -> bool {
+    /// Far more than any page or chunk holds.
+    const MAX_RAW: u64 = 256 << 20;
+    let Some((kind, name)) = key.split_once('/') else {
+        return true;
+    };
+    let hash = match kind {
+        "commits" => Some(Hash::of(data)),
+        "packs" => {
+            return name.strip_suffix(".pack") == Some(Hash::of(data).hex().as_str());
+        }
+        "pages" => decompress(data, MAX_RAW).ok().map(|raw| Hash::of(&raw)),
+        "chunks" => decode_blob(data, MAX_RAW).ok().map(|raw| Hash::of(&raw)),
+        _ => return true,
+    };
+    hash.is_some_and(|h| h.hex() == name)
+}
+
+/// zstd-decompress at most `max` bytes. Memory grows with what comes out, so neither a stored
+/// size nor a frame's header can ask for more than there is.
+pub fn decompress(stored: &[u8], max: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = vec![];
+    zstd::stream::read::Decoder::with_buffer(stored)?
+        .take(max.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        bail!("decompresses to more than {max} bytes");
+    }
+    Ok(out)
 }
 
 /// Builds one pack: blobs back to back, then a footer index for GC and fsck.

@@ -328,6 +328,10 @@ impl Proxy {
                 }
             }
             "PUT" => {
+                // Nothing replaces an immutable object, so a wrong one would stay.
+                if !crate::pack::is_object(key, &body) {
+                    return Err(Reply::new(400, format!("not the content {key} names")));
+                }
                 let expected = match (h("if-none-match"), h("if-match")) {
                     (Some("*"), _) => Some(None),
                     (_, Some(t)) => Some(Some(
@@ -399,6 +403,14 @@ pub async fn serve(root: &str, addr: &str, auth: Option<String>, anonymous: bool
                 {
                     let _ = req.respond(
                         tiny_http::Response::from_string("body too large").with_status_code(413),
+                    );
+                    return;
+                }
+                // A client that went away reads as the end of its body.
+                if req.body_length().is_some_and(|n| n != body.len()) {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string("the body was cut off")
+                            .with_status_code(400),
                     );
                     return;
                 }
