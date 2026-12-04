@@ -447,17 +447,26 @@ impl Repo {
         std::fs::read(self.cache_path(kind, h)?).ok()
     }
 
+    /// Keep a stored object's bytes, which the caller has verified.
     fn cache_write(&self, kind: &str, h: &Hash, data: &[u8]) {
+        if self.cache_path(kind, h).is_some_and(|p| !p.exists()) {
+            self.cache_replace(kind, h, data);
+        }
+    }
+
+    /// [`Repo::cache_write`], over a damaged copy if there is one.
+    fn cache_replace(&self, kind: &str, h: &Hash, data: &[u8]) {
         let Some(p) = self.cache_path(kind, h) else {
             return;
         };
-        if p.exists() {
-            return;
-        }
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        let tmp = p.with_extension(format!(
+            "tmp{}.{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
         if std::fs::write(&tmp, data).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
         }
@@ -927,15 +936,18 @@ impl Repo {
         if let Some(c) = self.commits.lock().unwrap().get(h) {
             return Ok(c.clone());
         }
-        let data = match self.cache_read("commits", h) {
-            Some(d) => Bytes::from(d),
+        // As `page`: a damaged copy is fetched again, and only verified bytes are kept.
+        let cached = self.cache_read("commits", h);
+        let c = match cached.and_then(|d| Commit::decode(h, &d).ok()) {
+            Some(c) => c,
             None => {
                 let d = self.store.get(&commit_key(h)).await?;
-                self.cache_write("commits", h, &d);
-                d
+                let c = Commit::decode(h, &d)?;
+                self.cache_replace("commits", h, &d);
+                c
             }
         };
-        let c = Arc::new(Commit::decode(h, &data)?);
+        let c = Arc::new(c);
         self.commits.lock().unwrap().insert(*h, c.clone());
         Ok(c)
     }
@@ -1084,7 +1096,7 @@ impl Repo {
                 None => {
                     let d = self.store.get(&page_key(h)).await?;
                     let p = decode_stored_page(h, &d)?;
-                    self.cache_write("pages", h, &d);
+                    self.cache_replace("pages", h, &d);
                     p
                 }
             }
@@ -1564,7 +1576,15 @@ impl Repo {
         ));
         let verified_ready = ready
             .into_iter()
-            .map(|(i, b, f)| verify(&entries[i], &b).map(|_| (i, b, f)))
+            .map(|(i, b, f)| {
+                let e = &entries[i];
+                match e.loc {
+                    Loc::Inline(_) => verify(e, &b)?,
+                    // A local copy, hashed as it was read.
+                    _ => anyhow::ensure!(b.len() as u64 == e.size, "{} is of another size", e.path),
+                }
+                Ok((i, b, f))
+            })
             .collect::<Result<Vec<_>>>();
         let first = stream::iter(early.map(Err).into_iter().chain(match verified_ready {
             Ok(items) if items.is_empty() => None,
