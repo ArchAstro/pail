@@ -29,8 +29,20 @@ func TestFileURLsKeepTheirEscapes(t *testing.T) {
 }
 
 func TestCloudPrefixesArePlain(t *testing.T) {
-	if _, err := Open(context.Background(), "gs://b/my%20repo", Options{GCSBaseURL: "http://127.0.0.1:1"}); err == nil {
-		t.Fatal("a prefix object_store would escape differently was accepted")
+	open := func(url string) error {
+		_, err := Open(context.Background(), url, Options{GCSBaseURL: "http://127.0.0.1:1"})
+		return err
+	}
+	// The Rust pail would read and write each of these under another name.
+	for _, bad := range []string{"my%20repo", "a%2Fb", "%61", "a//b", "a/../b", "a/./b", "..", "a/%2e%2e/b"} {
+		if open("gs://b/"+bad) == nil {
+			t.Errorf("prefix %s was accepted", bad)
+		}
+	}
+	for _, ok := range []string{"gs://b", "gs://b/", "gs://b/acme/app-1.2_x/", "gs://b//acme/"} {
+		if err := open(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
 	}
 }
 
