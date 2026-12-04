@@ -347,8 +347,12 @@ pub fn write_disk(root: &Path, path: &str, kind: Kind, data: &[u8]) -> Result<()
     Ok(())
 }
 
-/// Remove a file and any directories it leaves empty.
+/// Remove a file and any directories it leaves empty. A path that isn't there, is a directory
+/// or leads out of the tree through a symlink is left alone.
 pub fn remove_disk(root: &Path, path: &str) -> Result<()> {
+    if lstat_in(root, path)?.is_none_or(|md| md.is_dir()) {
+        return Ok(());
+    }
     let full = root.join(path);
     match std::fs::remove_file(&full) {
         Ok(()) => {}
@@ -917,7 +921,7 @@ impl Worktree {
     fn disk_paths(
         &self,
         tracked: impl Iterator<Item = String>,
-    ) -> HashMap<String, std::fs::Metadata> {
+    ) -> Result<HashMap<String, std::fs::Metadata>> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<(String, std::fs::Metadata)>>();
         let root = self.root.clone();
         ignore_walker_builder(&self.root).build_parallel().run(|| {
@@ -955,12 +959,14 @@ impl Worktree {
         let mut out: HashMap<String, std::fs::Metadata> = rx.into_iter().flatten().collect();
         for p in tracked {
             if !out.contains_key(&p) {
-                if let Ok(md) = std::fs::symlink_metadata(self.root.join(&p)) {
+                // Not seeing a file is only a deletion if it is certainly not there: an
+                // unreadable directory is an error.
+                if let Some(md) = lstat_in(&self.root, &p)? {
                     out.insert(p, md);
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Hash everything on disk, reusing the stat cache for unchanged files.
@@ -974,7 +980,7 @@ impl Worktree {
             .unwrap_or(0);
         let mut out = BTreeMap::new();
         let mut dirty = false;
-        for (p, md) in self.disk_paths(tracked) {
+        for (p, md) in self.disk_paths(tracked)? {
             let full = self.root.join(&p);
             if let Some(c) = cache.get(&p) {
                 // Files modified in the same second the cache was written are re-hashed (racy mtime).
@@ -1004,7 +1010,9 @@ impl Worktree {
                     }
                 }
             }
-            let Some((kind, data)) = read_disk(&full)? else {
+            let Some((kind, data)) =
+                read_disk(&full).with_context(|| format!("reading {}", full.display()))?
+            else {
                 continue;
             };
             let hash = Hash::of(&data);
