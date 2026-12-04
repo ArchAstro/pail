@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // A file:// URL names the directory as written, percent escapes and all, as the Rust pail
@@ -218,6 +219,36 @@ func TestListingsAreWhole(t *testing.T) {
 			if last == "true" && err == nil {
 				t.Errorf("%s: part of a listing passed for all of it: %v", name, got)
 			}
+		}
+	}
+}
+
+// A delete does not fall between a swap's read and its write, which would bring the object
+// back after the delete returned.
+func TestFileDeletesWaitForSwaps(t *testing.T) {
+	ctx := context.Background()
+	f, err := NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Put(ctx, "refs/a", []byte("1"), Cond{}); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := f.lock() // a swap under way
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- f.Delete(ctx, "refs/a") }()
+	select {
+	case err := <-deleted:
+		t.Errorf("deleted during a swap (%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unlock()
+	if !t.Failed() {
+		if err := <-deleted; err != nil {
+			t.Error(err)
 		}
 	}
 }

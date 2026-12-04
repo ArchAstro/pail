@@ -296,6 +296,12 @@ func (f *File) Delete(_ context.Context, key string) error {
 	if err != nil {
 		return err
 	}
+	// Under the lock: between a swap's read and its rename, the swap would bring the object back.
+	unlock, err := f.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return notFound(os.Remove(p))
 }
 
