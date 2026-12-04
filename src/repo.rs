@@ -579,11 +579,38 @@ impl Repo {
             vec![],
             Lineage::default(),
         ))?);
+        // Under the lease, so it stays if it is there: gc may have collected the commit since
+        // its last branch went away, and the local copy of it would not tell.
+        self.check_stored([commit]).await?;
         self.leases.check()?;
         match self.store.cas(&ref_key(name), body, None).await? {
             Cas::Ok(v) => Ok(v),
             Cas::Conflict => bail!("branch {name} already exists"),
         }
+    }
+
+    /// Fail unless the store has every one of `commits`.
+    async fn check_stored(&self, commits: impl IntoIterator<Item = Hash>) -> Result<()> {
+        let keys: Vec<String> = commits.into_iter().map(|c| commit_key(&c)).collect();
+        let stored = self.stored_of(keys.iter().cloned()).await?;
+        match keys.iter().find(|k| !stored.contains(*k)) {
+            Some(k) => bail!("{k} is not in the store: gc has deleted it"),
+            None => Ok(()),
+        }
+    }
+
+    /// The commits a rewrite made, down to and with the one it put them on.
+    async fn rewritten_stack(&self, req: &RewriteRequest) -> Result<Vec<Hash>> {
+        let made: HashSet<&Hash> = req.map.values().flatten().collect();
+        let mut out = vec![req.new];
+        let mut at = req.new;
+        while made.contains(&at)
+            && let Some(p) = self.commit_meta(&at).await?.parent
+        {
+            out.push(p);
+            at = p;
+        }
+        Ok(out)
     }
 
     /// Move a branch to any commit (not necessarily a descendant): a rewrite with no map, so
@@ -630,6 +657,8 @@ impl Repo {
         check: Option<PublishCheck<'_>>,
     ) -> Result<RewriteOutcome> {
         validate_branch(&req.branch)?;
+        // As `create_branch`: what the new history stands on may have been another branch's.
+        self.check_stored(self.rewritten_stack(&req).await?).await?;
         let started = std::time::Instant::now();
         let mut checked = false;
         let mut attempts = 0;

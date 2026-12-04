@@ -981,6 +981,72 @@ async fn paths_that_cannot_be_checked_out_are_refused() {
 
 // ---------- what a ref may point at ----------
 
+/// A branch is not created on a commit that gc has collected: its branch was deleted while a
+/// working copy, or this client's memory, still had it.
+#[tokio::test]
+async fn no_branch_is_made_on_a_collected_commit() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+    repo.create_branch("topic", c0).await.unwrap();
+    let c1 = commit(&repo, "topic", Some(c0), &[("b", &big("b"))]).await;
+    repo.delete_branch("topic").await.unwrap();
+    collect(&client(&url)).await.unwrap();
+    repo.create_branch("again", c1)
+        .await
+        .expect_err("made on a missing commit");
+    collect(&client(&url)).await.expect("gc still runs");
+}
+
+/// Nor is a branch rewritten onto one: an interactive rebase onto a branch that was deleted,
+/// and collected, while the editor was open.
+#[tokio::test]
+async fn no_branch_is_rewritten_onto_a_collected_commit() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+    for b in ["upstream", "topic"] {
+        repo.create_branch(b, c0).await.unwrap();
+    }
+    commit(&repo, "upstream", Some(c0), &[("u0", &big("u0"))]).await;
+    let up = repo.read_ref("upstream").await.unwrap().unwrap().0;
+    let up = commit(&repo, "upstream", Some(up), &[("u", &big("u"))]).await;
+    let tip = commit(&repo, "topic", Some(c0), &[("t", &big("t"))]).await;
+    let plan = pail::rebase::default_plan(&repo, "topic", tip, c0, up)
+        .await
+        .unwrap();
+    let built = pail::rebase::build(&repo, &plan, "T <t@example.com>", "0 +0000")
+        .await
+        .unwrap();
+    repo.delete_branch("upstream").await.unwrap();
+    collect(&client(&url)).await.unwrap();
+
+    let writing = repo.writing().await.unwrap();
+    pail::rebase::store(&repo, &built).await.unwrap();
+    let rewritten = repo
+        .rewrite_ref(
+            pail::repo::RewriteRequest {
+                branch: "topic".into(),
+                expected: tip,
+                new: built.tip,
+                op: "rebase".into(),
+                committer: "T <t@example.com>".into(),
+                date: "0 +0000".into(),
+                map: built.map.clone(),
+                since: None,
+            },
+            None,
+        )
+        .await;
+    writing.done().await.unwrap();
+    rewritten.expect_err("topic was moved onto missing commits");
+    read_back(&repo.store, "topic").await.unwrap();
+    // And what was there stays usable.
+    let d = put(&repo, &[("t2", "t")]).await;
+    repo.commit(req("topic", Some(tip), d, "t2")).await.unwrap();
+    collect(&client(&url)).await.expect("gc still runs");
+}
+
 // ---------- decoders ----------
 
 fn entry(path: &str, loc: Loc) -> Entry {
