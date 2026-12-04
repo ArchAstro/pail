@@ -28,18 +28,13 @@ use crate::store::Store;
 
 pub const DOT: &str = ".pail";
 
-/// Fail unless `path` may be put in a working copy: relative, with no empty, `.` or `..`
-/// segment, and nothing under a `.pail` or `.git`, whose config and hooks name programs to run.
-/// Anyone who can write the store decides what its trees hold, so every checkout asks.
+/// Fail unless `path` may be put in a working copy ([`crate::repo::bad_path`]). Anyone who can
+/// write the store decides what its trees hold, so every checkout asks.
 pub fn check_path(path: &str) -> Result<()> {
-    let ok = !path.contains('\0')
-        && path.split('/').all(|s| {
-            !matches!(s, "" | "." | "..")
-                && !s.eq_ignore_ascii_case(DOT)
-                && !s.eq_ignore_ascii_case(".git")
-        });
-    anyhow::ensure!(ok, "unsafe path {path:?}");
-    Ok(())
+    match crate::repo::bad_path(path) {
+        Some(why) => anyhow::bail!("unsafe path {path:?}: it {why}"),
+        None => Ok(()),
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
