@@ -3788,3 +3788,19 @@ fn odd_revisions_and_date_formats_do_not_panic() {
     let log = pail(&a, &["log", "-1", "--format=%ad", "--date=format:%Y %Q"]);
     assert!(log.trim_end().ends_with(" %Q"), "{log}");
 }
+
+#[test]
+fn auth_remove_stays_in_the_extensions_directory() {
+    let (_tmp, t) = temp();
+    write(
+        &t.join("ext/pail-credential-a/pail-credential-a"),
+        "#!/bin/sh\n",
+    );
+    write(&t.join("mine/file"), "keep");
+    let o = cmd(&t, &["auth", "remove", "a/../../mine"])
+        .env("PAIL_EXTENSIONS_DIR", t.join("ext"))
+        .output()
+        .unwrap();
+    assert_eq!(read(&t.join("mine/file")), "keep");
+    assert!(!o.status.success(), "{o:?}");
+}
