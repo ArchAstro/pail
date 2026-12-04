@@ -100,6 +100,13 @@ func (r *rotating) Invalidate() bool {
 
 // After S3 refuses a credential, the retry carries the one the source gives next.
 func TestS3RetriesWithTheNewCredential(t *testing.T) {
+	// AWS answers an expired session token with 400, some S3 APIs with 403.
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) { testS3RetriesWithTheNewCredential(t, status) })
+	}
+}
+
+func testS3RetriesWithTheNewCredential(t *testing.T, status int) {
 	var mu sync.Mutex
 	var seen []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +114,7 @@ func TestS3RetriesWithTheNewCredential(t *testing.T) {
 		seen = append(seen, r.Header.Get("Authorization"))
 		mu.Unlock()
 		if strings.Contains(r.Header.Get("Authorization"), "Credential=OLDKEY/") {
-			w.WriteHeader(http.StatusForbidden)
+			w.WriteHeader(status)
 			w.Write([]byte(`<Error><Code>ExpiredToken</Code><Message>expired</Message></Error>`))
 			return
 		}

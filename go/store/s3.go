@@ -80,8 +80,13 @@ func s3Error(err error) error {
 		return nil
 	}
 	var re *smithyhttp.ResponseError
+	var ae smithy.APIError
 	if errors.As(err, &re) {
 		switch status := re.HTTPStatusCode(); {
+		case (status == http.StatusBadRequest || status == http.StatusForbidden) &&
+			errors.As(err, &ae) && strings.Contains(ae.ErrorCode(), "Expired"):
+			// S3 answers an expired session token with 400, some S3 APIs with 403.
+			return fmt.Errorf("%w: %w", ErrUnauthenticated, err)
 		case status == http.StatusNotFound:
 			return fmt.Errorf("%w: %w", ErrNotFound, err)
 		case status == http.StatusConflict:
@@ -94,10 +99,6 @@ func s3Error(err error) error {
 		case status == http.StatusUnauthorized:
 			return fmt.Errorf("%w: %w", ErrUnauthenticated, err)
 		case status == http.StatusForbidden:
-			var ae smithy.APIError
-			if errors.As(err, &ae) && strings.Contains(ae.ErrorCode(), "Expired") {
-				return fmt.Errorf("%w: %w", ErrUnauthenticated, err)
-			}
 			return fmt.Errorf("%w: %w", ErrPermission, err)
 		case status == http.StatusRequestedRangeNotSatisfiable:
 			return fmt.Errorf("%w: %w", ErrRange, err)
@@ -106,7 +107,6 @@ func s3Error(err error) error {
 		}
 		return err
 	}
-	var ae smithy.APIError
 	if errors.As(err, &ae) {
 		return err
 	}
