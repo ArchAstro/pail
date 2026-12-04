@@ -225,7 +225,11 @@ impl Lease {
             let Some((gc, _)) = held_by_gc else {
                 return Ok(Lease::held(store, key, LeaseKind::Shared, sent));
             };
-            store.delete(&key).await?;
+            if let Err(e) = store.delete(&key).await {
+                // Not passed on as it is: a refusal here is not the store refusing leases
+                // (`WriteLeases::enter` then writes without one), and gc is running.
+                bail!("gc is running ({gc}), and the lease {key} cannot be taken back: {e:#}");
+            }
             if started.elapsed() >= wait {
                 bail!("gc is running ({gc}); try again when it finishes");
             }
