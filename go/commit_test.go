@@ -323,3 +323,27 @@ func TestPailReadsCommitChanges(t *testing.T) {
 }
 
 func keys(m map[string]string) []string { return sortedKeys(m) }
+
+// A caller may edit the bytes ReadFile gave it. They were the cached page's own, so the next
+// commit stored that page with the edited bytes under the file's old hash, unreadable for good.
+func TestEditingWhatReadFileReturnedChangesNoFile(t *testing.T) {
+	r := newTestRepo(t)
+	base := mustCommit(t, r, "main", Hash{}, map[string]FileEdit{"a": write("hello"), "b": write("b")})
+	c, err := r.Commit(t.Context(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _, err := r.Entry(t.Context(), c.Root, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := r.ReadFile(t.Context(), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[0] = 'X'
+	id := mustCommit(t, r, "main", base, edit("b", "changed"))
+	if got := files(t, NewRepo(r.Store), id); got["a"] != "hello" {
+		t.Fatalf("a is now %q", got["a"])
+	}
+}
