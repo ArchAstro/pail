@@ -22,8 +22,12 @@ import (
 // A struct's fields are named by their json tags, exactly. A field may be missing only if it
 // is a pointer (an Option) or its tag says omitempty (#[serde(default)]); only a pointer may
 // be null. A field given twice is an error, an unknown one is ignored. Of two equal keys in a
-// map the last wins. An array has exactly its elements, as a Rust tuple does.
+// map the last wins. An array has exactly its elements, as a Rust tuple does. Invalid UTF-8 is
+// an error even in what is ignored or kept as written, where serde refuses it in most places.
 func Unmarshal(data []byte, into any) error {
+	if !utf8.Valid(data) {
+		return errors.New("not valid UTF-8")
+	}
 	if !json.Valid(data) {
 		var v json.RawMessage
 		if err := json.Unmarshal(data, &v); err != nil {
@@ -121,9 +125,6 @@ func (d *decoder) str() (string, error) {
 		return "", fmt.Errorf("expected a string at byte %d", d.pos)
 	}
 	raw := string(d.raw())
-	if !utf8.ValidString(raw) {
-		return "", fmt.Errorf("string is not valid UTF-8: %q", raw)
-	}
 	if !strings.Contains(raw, `\`) {
 		return raw, nil
 	}
