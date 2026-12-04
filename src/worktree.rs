@@ -172,6 +172,14 @@ pub struct Status {
     pub staged: Vec<(String, char)>,
     pub unstaged: Vec<(String, char)>,
     pub untracked: Vec<String>,
+    /// Untracked files that can't be added, since their names are not UTF-8 (shown lossily).
+    pub unnameable: Vec<String>,
+}
+
+/// What a scan of the disk found.
+struct Scan {
+    files: BTreeMap<String, DiskFile>,
+    unnameable: Vec<String>,
 }
 
 impl Status {
@@ -1023,8 +1031,9 @@ impl Worktree {
     fn disk_paths(
         &self,
         tracked: impl Iterator<Item = String>,
-    ) -> Result<HashMap<String, std::fs::Metadata>> {
+    ) -> Result<(HashMap<String, std::fs::Metadata>, Vec<String>)> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<(String, std::fs::Metadata)>>();
+        let unnameable = std::sync::Mutex::new(vec![]);
         let root = self.root.clone();
         ignore_walker_builder(&self.root).build_parallel().run(|| {
             // Each walker thread batches its finds and sends them when it is done.
@@ -1038,6 +1047,7 @@ impl Worktree {
                 }
             }
             let mut batch = Batch(vec![], tx.clone());
+            let unnameable = &unnameable;
             let root = root.clone();
             Box::new(move |ent| {
                 let Ok(ent) = ent else {
@@ -1050,8 +1060,12 @@ impl Worktree {
                     ent.path().strip_prefix(&root),
                     ent.path().symlink_metadata(),
                 ) {
-                    if let Some(s) = rel.to_str() {
-                        batch.0.push((s.to_string(), md));
+                    match rel.to_str() {
+                        Some(s) => batch.0.push((s.to_string(), md)),
+                        None => unnameable
+                            .lock()
+                            .unwrap()
+                            .push(rel.to_string_lossy().into_owned()),
                     }
                 }
                 ignore::WalkState::Continue
@@ -1068,14 +1082,13 @@ impl Worktree {
                 }
             }
         }
-        Ok(out)
+        let mut unnameable = unnameable.into_inner().unwrap();
+        unnameable.sort();
+        Ok((out, unnameable))
     }
 
     /// Hash everything on disk, reusing the stat cache for unchanged files.
-    pub fn scan(
-        &self,
-        tracked: impl Iterator<Item = String>,
-    ) -> Result<BTreeMap<String, DiskFile>> {
+    fn scan(&self, tracked: impl Iterator<Item = String>) -> Result<Scan> {
         let mut cache = self.load_statcache();
         let cache_written = std::fs::metadata(self.statcache_path())
             .map(|m| m.mtime())
@@ -1085,7 +1098,8 @@ impl Worktree {
             .map_or(0, |d| d.as_secs() as i64);
         let mut out = BTreeMap::new();
         let mut dirty = false;
-        for (p, md) in self.disk_paths(tracked)? {
+        let (found, unnameable) = self.disk_paths(tracked)?;
+        for (p, md) in found {
             let full = self.root.join(&p);
             if let Some(c) = cache.get(&p) {
                 // Files modified in the same second the cache was written are re-hashed (racy mtime).
@@ -1142,7 +1156,10 @@ impl Worktree {
             cache.retain(|k, _| out.contains_key(k));
             self.save_statcache(&cache)?;
         }
-        Ok(out)
+        Ok(Scan {
+            files: out,
+            unnameable,
+        })
     }
 
     /// Base with the stage applied: what `commit` would produce.
@@ -1183,8 +1200,14 @@ impl Worktree {
     pub async fn status(&self) -> Result<Status> {
         let base = self.base_entries().await?;
         let index = self.index_view(&base);
-        let disk = self.scan(index.keys().cloned())?;
-        let mut st = Status::default();
+        let Scan {
+            files: disk,
+            unnameable,
+        } = self.scan(index.keys().cloned())?;
+        let mut st = Status {
+            unnameable,
+            ..Default::default()
+        };
         for (p, s) in &self.stage {
             let code = match (s, base.contains_key(p)) {
                 (Staged::Del, _) => 'D',
@@ -1237,7 +1260,15 @@ impl Worktree {
         let _lock = self.lock()?;
         let base = self.base_entries().await?;
         let index = self.index_view(&base);
-        let disk = self.scan(index.keys().cloned())?;
+        let Scan {
+            files: disk,
+            unnameable,
+        } = self.scan(index.keys().cloned())?;
+        if !tracked_only
+            && let Some(p) = unnameable.iter().find(|p| Self::matches(spec, p))
+        {
+            bail!("can't add {p}: its name is not UTF-8 (rename or ignore it)");
+        }
         let candidates: BTreeSet<String> = index
             .keys()
             .chain(disk.keys())
@@ -1794,7 +1825,7 @@ impl Worktree {
         let _lock = self.lock()?;
         let base = self.base_entries().await?;
         let index = self.index_view(&base);
-        let disk = self.scan(index.keys().cloned())?;
+        let disk = self.scan(index.keys().cloned())?.files;
         let pending = dot(&self.root).join("pending");
         let mut fetch = vec![];
         let mut n = 0;

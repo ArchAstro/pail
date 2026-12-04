@@ -765,7 +765,11 @@ fn main() {
     // Shell completion requests (COMPLETE=<shell> pail …) are answered here and exit.
     clap_complete::CompleteEnv::with_factory(Cli::command).complete();
     // `pail <name>` for a name that is not built in runs the plugin `pail-<name>`.
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // (`env::args` would panic on an argument that is not UTF-8; clap reports those.)
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if matches!(argv.as_slice(), [] | [_])
         && argv.first().is_none_or(|a| a == "--help" || a == "-h")
     {
@@ -1588,7 +1592,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .map(|h| h.short())
                     .unwrap_or_else(|| "(empty)".into())
             );
-            if st.is_clean() && st.untracked.is_empty() {
+            if st.is_clean() && st.untracked.is_empty() && st.unnameable.is_empty() {
                 println!("nothing to commit, working copy clean");
             }
             if !st.staged.is_empty() {
@@ -1602,6 +1606,10 @@ async fn run(cli: Cli) -> Result<()> {
             if !st.untracked.is_empty() {
                 println!("\nuntracked:");
                 st.untracked.iter().for_each(|p| println!("  ? {p}"));
+            }
+            if !st.unnameable.is_empty() {
+                println!("\nuntracked, can't be added (the name is not UTF-8):");
+                st.unnameable.iter().for_each(|p| println!("  ? {p}"));
             }
         }
         Cmd::Add { paths, all } => {
@@ -2506,7 +2514,8 @@ async fn run(cli: Cli) -> Result<()> {
             if !force {
                 let st = wt.status().await?;
                 let changed = st.staged.iter().chain(&st.unstaged).map(|(p, _)| p);
-                if let Some(p) = changed.chain(&st.untracked).next() {
+                let new = st.untracked.iter().chain(&st.unnameable);
+                if let Some(p) = changed.chain(new).next() {
                     bail!(
                         "{} has uncommitted changes or untracked files, such as {p} (use --force to delete anyway)",
                         root.display()
