@@ -833,6 +833,14 @@ pub fn find_root(start: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Fail unless `dir` is free for a new working copy.
+pub fn check_vacant(dir: &Path) -> Result<()> {
+    if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
+        bail!("{} exists and is not empty", dir.display());
+    }
+    Ok(())
+}
+
 impl Worktree {
     pub fn open(start: &Path) -> Result<Worktree> {
         let root = find_root(start)?;
@@ -861,9 +869,31 @@ impl Worktree {
         at: Option<Hash>,
         co: &mut Checkout,
     ) -> Result<Worktree> {
-        if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
-            bail!("{} exists and is not empty", dir.display());
+        check_vacant(dir)?;
+        let existed = dir.exists();
+        let done = Worktree::clone_into(store, shared, dir, branch, at, co).await;
+        if done.is_err() {
+            // Nothing was here before, so all of it is half a checkout: a retry needs it gone.
+            if existed {
+                for ent in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let p = ent.path();
+                    let _ = std::fs::remove_dir_all(&p).or_else(|_| std::fs::remove_file(&p));
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
+        done
+    }
+
+    async fn clone_into(
+        store: &str,
+        shared: Option<&LocalRepo>,
+        dir: &Path,
+        branch: &str,
+        at: Option<Hash>,
+        co: &mut Checkout,
+    ) -> Result<Worktree> {
         std::fs::create_dir_all(dot(dir).join("pending"))?;
         let root = std::fs::canonicalize(dir)?;
         let local = match shared {

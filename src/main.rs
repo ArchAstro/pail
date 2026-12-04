@@ -2418,6 +2418,8 @@ async fn run(cli: Cli) -> Result<()> {
             // From a working copy or a bare repository: the new one links to the same repository.
             let ctx = Ctx::open(None, cli.repo, ids).await?;
             let local = ctx.local.clone().context("not in a local repository")?;
+            // Before -b makes a branch in the store.
+            pail::worktree::check_vacant(&path)?;
             let (cur_branch, cur_base) = (ctx.branch().await?.to_string(), ctx.head().await?);
             let (br, at) = match (create, branch) {
                 (Some(_), Some(_)) => bail!("use either -b or --branch"),
