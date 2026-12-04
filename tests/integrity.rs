@@ -850,6 +850,135 @@ async fn bad_bytes_from_the_store_are_not_cached() {
 
 // ---------- trees ----------
 
+/// One writer adds a file `a`, another `a/b`: no path in common, but no tree has both, and no
+/// checkout of one that does succeeds. The second is a conflict, however it arrives.
+#[tokio::test]
+async fn a_file_and_a_directory_of_one_name_conflict() {
+    for (first, second) in [("a", "a/b/c"), ("a/b/c", "a"), ("a/b", "a/b/c/d")] {
+        let (_d, url) = bucket();
+        let repo = client(&url);
+        let c0 = commit(&repo, "main", None, &[("seed", "s"), ("a-z", "near")]).await;
+        // Replayed on a moved head.
+        commit(&repo, "main", Some(c0), &[(first, "1")]).await;
+        let d = put(&repo, &[(second, "2")]).await;
+        let err = repo
+            .commit(req("main", Some(c0), d.clone(), "2"))
+            .await
+            .expect_err("both landed");
+        assert!(err.downcast_ref::<ConflictError>().is_some(), "{err:#}");
+        // Landed from a branch.
+        repo.create_branch("topic", c0).await.unwrap();
+        repo.commit(req("topic", Some(c0), d, "2")).await.unwrap();
+        let err = repo
+            .land_stack("topic", "main", "T <t@example.com>", "0 +0000")
+            .await
+            .expect_err("both landed");
+        assert!(err.downcast_ref::<ConflictError>().is_some(), "{err:#}");
+        // Rebased.
+        let tip = repo.read_ref("topic").await.unwrap().unwrap().0;
+        let onto = repo.read_ref("main").await.unwrap().unwrap().0;
+        let plan = pail::rebase::default_plan(&repo, "topic", tip, c0, onto)
+            .await
+            .unwrap();
+        let err = pail::rebase::build(&repo, &plan, "T <t@example.com>", "0 +0000")
+            .await
+            .err()
+            .expect("both applied");
+        assert!(err.downcast_ref::<ConflictError>().is_some(), "{err:#}");
+        assert_eq!(read_back(&repo.store, "main").await.unwrap().len(), 3);
+    }
+}
+
+/// Turning a file into a directory and back is an ordinary change, and a name that merely
+/// starts like another is no collision.
+#[tokio::test]
+async fn a_file_may_become_a_directory() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    let mut files: Vec<(String, &str)> = (0..1500).map(|i| (format!("d/{i:04}"), "x")).collect();
+    files.push(("a".into(), "file"));
+    files.push(("a.txt".into(), "file"));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+    let c0 = commit(&repo, "main", None, &files).await;
+    let mut d = put(&repo, &[("a/b", "1"), ("a/c", "2"), ("d/0700x", "3")]).await;
+    let alone = repo.commit(req("main", Some(c0), d.clone(), "no")).await;
+    alone.expect_err("a and a/b in one tree");
+    d.insert("a".into(), None);
+    let c1 = repo.commit(req("main", Some(c0), d, "dir")).await.unwrap();
+    let mut d = put(&repo, &[("a", "again")]).await;
+    let alone = repo
+        .commit(req("main", Some(c1.commit), d.clone(), "no"))
+        .await;
+    alone.expect_err("a and a/b in one tree");
+    d.insert("a/b".into(), None);
+    d.insert("a/c".into(), None);
+    repo.commit(req("main", Some(c1.commit), d, "file"))
+        .await
+        .unwrap();
+    assert_eq!(read_back(&repo.store, "main").await.unwrap().len(), 1503);
+}
+
+/// Paths no working copy can hold, or that would write outside it or into `.pail/`, are never
+/// stored.
+#[tokio::test]
+async fn paths_that_cannot_be_checked_out_are_refused() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+    for bad in [
+        "",
+        "/etc/x",
+        "../x",
+        "b/../../x",
+        "b//c",
+        "b/",
+        "./b",
+        "b/.",
+        "b\0c",
+        ".pail",
+        ".pail/hooks/pre-commit",
+    ] {
+        let d = put(&repo, &[(bad, "x")]).await;
+        let r = repo.commit(req("main", Some(c0), d, "bad")).await;
+        assert!(r.is_err(), "{bad:?} was committed");
+    }
+    // An entry under another key than its path, and one with nowhere to read it from.
+    let e = put(&repo, &[("z", "x")])
+        .await
+        .remove("z")
+        .unwrap()
+        .unwrap();
+    let mut lost = e.clone();
+    lost.loc = Loc::Unresolved;
+    for (key, e) in [("y", e), ("z", lost)] {
+        let d = Delta::from([(key.to_string(), Some(e))]);
+        let r = repo.commit(req("main", Some(c0), d, "bad")).await;
+        assert!(r.is_err(), "{key} was committed");
+    }
+    // One writer's bad intent is not landed, and does not fail the others.
+    let d = put(&repo, &[("../../x", "x")]).await;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = format!("{nanos:020}-deadbeef");
+    let puts = encode_page(&Page::Leaf(d.into_values().flatten().collect()));
+    let intent = serde_json::json!({
+        "id": id, "base": c0, "puts": hex::encode(puts), "deletes": [],
+        "fields": {"author": "D", "author_date": "0 +0000", "committer": "D",
+            "committer_date": "0 +0000", "message": "bad", "meta": {}},
+    });
+    repo.store
+        .put(
+            &format!("intents/main/{id}.json"),
+            Bytes::from(intent.to_string()),
+        )
+        .await
+        .unwrap();
+    commit(&repo, "main", Some(c0), &[("b", "b")]).await;
+    assert_eq!(read_back(&repo.store, "main").await.unwrap(), ["a", "b"]);
+}
+
 // ---------- what a ref may point at ----------
 
 // ---------- decoders ----------
