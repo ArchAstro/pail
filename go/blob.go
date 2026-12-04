@@ -109,7 +109,15 @@ func DecodeBlob(stored []byte, rawLen uint64) ([]byte, error) {
 		if rawLen > 1<<40 {
 			return nil, fmt.Errorf("%w: implausible blob length", ErrCorrupt)
 		}
-		out, err := zstdDecoder.DecodeAll(stored[1:], make([]byte, 0, rawLen))
+		var out []byte
+		var err error
+		if rawLen <= 2*chunkMax {
+			out, err = zstdDecoder.DecodeAll(stored[1:], make([]byte, 0, rawLen))
+		} else if out, err = readZstd(stored[1:], int64(rawLen)); errors.Is(err, ErrLimit) {
+			// pail stores no blob this large, but reads one, into a buffer that grows with what
+			// the frame holds instead of what the page claims.
+			err = errors.New("longer than its file")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
 		}

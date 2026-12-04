@@ -440,7 +440,8 @@ func (r *Repo) ReadFile(ctx context.Context, e Entry) ([]byte, error) {
 		if total != e.Size {
 			return nil, fmt.Errorf("%w: %s: chunks hold %d bytes, the file %d", ErrCorrupt, e.Path, total, e.Size)
 		}
-		data = make([]byte, 0, e.Size)
+		// It grows with what is read: the sizes are the page's claims.
+		data = make([]byte, 0, min(e.Size, 64<<20))
 		for _, c := range e.Loc.Chunks {
 			stored, err := r.read(ctx, ChunkKey(c.Hash))
 			if err != nil {

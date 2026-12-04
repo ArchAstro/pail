@@ -4,6 +4,7 @@ package pail
 // valid repository must not hit.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -216,6 +217,41 @@ func TestDocumentsAreReadAsSerdeReadsThem(t *testing.T) {
 	for _, loc := range []string{`{}`, `{"i":"00","c":[]}`, `{"p":["` + b.Hex() + `",0,1,2]}`, `{"c":[["` + b.Hex() + `"]]}`, `{"I":"00"}`, `{"i":null}`} {
 		if _, err := ParseChanges(fmt.Appendf(nil, `{"p":{"new":`+state+`}}`, loc)); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("location %s: %v", loc, err)
+		}
+	}
+}
+
+// Sizes in a page are claims: one no process could allocate is an error, not a crash.
+func TestClaimedSizesAreNotAllocated(t *testing.T) {
+	ctx := context.Background()
+	r := memRepo()
+	raw := bytes.Repeat([]byte("x"), 1000)
+	stored := EncodeBlob(raw)
+	if stored[0] != codecZstd {
+		t.Fatal("want a compressed blob")
+	}
+	h := HashOf(raw)
+	r.Store.PutNew(ctx, ChunkKey(h), stored)
+	r.Store.PutNew(ctx, PackKey(h), stored)
+	for _, size := range []uint64{1 << 40, 1 << 62, 1<<64 - 1} {
+		for _, loc := range []Loc{
+			{Kind: Packed, Pack: h, Len: uint64(len(stored))},
+			{Kind: Chunked, Chunks: []ChunkRef{{h, size}}},
+			{Kind: Chunked, Chunks: []ChunkRef{{h, 1000}, {h, size - 1000}}},
+		} {
+			if _, err := r.ReadFile(ctx, Entry{Path: "a", Size: size, Hash: h, Loc: loc}); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("size %d, %+v: %v", size, loc, err)
+			}
+		}
+	}
+	// A large blob still reads, and only at its length.
+	big := bytes.Repeat(noise(1<<16, 3), 200)
+	if got, err := DecodeBlob(EncodeBlob(big), uint64(len(big))); err != nil || !bytes.Equal(got, big) {
+		t.Errorf("large blob: %v", err)
+	}
+	for _, n := range []int{len(big) - 1, len(big) + 1} {
+		if _, err := DecodeBlob(EncodeBlob(big), uint64(n)); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("large blob as %d bytes: %v", n, err)
 		}
 	}
 }
