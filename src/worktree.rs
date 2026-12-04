@@ -777,6 +777,9 @@ fn ignore_walker_builder(root: &Path) -> ignore::WalkBuilder {
     let mut b = ignore::WalkBuilder::new(root);
     b.hidden(false)
         .require_git(false)
+        // The rules are the working copy's own: a .gitignore above it (a home directory kept
+        // in Git with `*`) is about another repository.
+        .parents(false)
         .add_custom_ignore_filename(".pailignore")
         .filter_entry(|e| e.file_name() != DOT && e.file_name() != ".git");
     b

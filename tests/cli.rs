@@ -3592,3 +3592,14 @@ fn add_and_restore_refuse_paths_that_name_nothing() {
     pail(&a, &["restore", "real"]);
     assert_eq!(read(&a.join("real")), "1");
 }
+
+#[test]
+fn ignore_rules_above_the_working_copy_do_not_apply() {
+    let (_tmp, t) = temp();
+    write(&t.join(".gitignore"), "*\n");
+    let (_, a, _) = pair(&t);
+    write(&a.join("f"), "f");
+    assert!(pail(&a, &["status"]).contains("? f"));
+    pail(&a, &["add", "-A"]);
+    assert_eq!(pail(&a, &["diff", "--staged"]), "A f\n");
+}
