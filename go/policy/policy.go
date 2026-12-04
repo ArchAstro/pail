@@ -8,14 +8,12 @@
 package policy
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/ArchAstro/pail/go/internal/serde"
 )
 
 type Op int
@@ -64,129 +62,36 @@ func IsContentKey(key string) bool {
 	return false
 }
 
-// objectFields decodes a JSON object into its exact-case fields, as serde does for a struct:
-// Go's encoding/json would also accept "Readers" for "readers", and would let the last of
-// two "readers" win where serde refuses the document.
-func objectFields(data []byte) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return nil, errors.New("not a JSON object")
-	}
-	fields := map[string]json.RawMessage{}
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
-			return nil, errors.New("not a JSON object")
-		}
-		name, _ := tok.(string)
-		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
-			return nil, errors.New("not a JSON object")
-		}
-		if _, dup := fields[name]; dup {
-			return nil, fmt.Errorf("duplicate field `%s`", name)
-		}
-		fields[name] = value
-	}
-	if _, err := dec.Token(); err != nil {
-		return nil, errors.New("not a JSON object")
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("trailing data after the JSON object")
-	}
-	return fields, nil
-}
-
-// stringList decodes a list of strings; like serde, null (or a null element) is an error.
-func stringList(raw json.RawMessage) ([]string, error) {
-	var items []*string
-	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
-		return nil, errors.New("want a list of strings")
-	}
-	out := make([]string, len(items))
-	for i, item := range items {
-		if item == nil {
-			return nil, errors.New("want a list of strings")
-		}
-		out[i] = *item
-	}
-	return out, nil
-}
-
-// Parse mirrors Policy::parse (and serde's strictness: exact field
-// names, no nulls, a required version).
+// Parse mirrors Policy::parse, with serde's strictness (internal/serde).
 func Parse(data []byte) (*Policy, error) {
-	fail := func(err error) (*Policy, error) { return nil, fmt.Errorf("invalid policy.json: %w", err) }
-	fields, err := objectFields(data)
-	if err != nil {
-		return fail(err)
+	var doc struct {
+		Version  uint32   `json:"version"`
+		Readers  []string `json:"readers,omitempty"`
+		Admins   []string `json:"admins,omitempty"`
+		GC       []string `json:"gc,omitempty"`
+		Branches map[string]struct {
+			Writers        []string `json:"writers,omitempty"`
+			Approvals      *uint32  `json:"approvals,omitempty"`
+			RequiredChecks []string `json:"required_checks,omitempty"`
+		} `json:"branches,omitempty"`
 	}
-	p := &Policy{Branches: map[string]Rule{}}
-	rawVersion, ok := fields["version"]
-	if !ok || json.Unmarshal(rawVersion, &p.Version) != nil {
-		return fail(errors.New("missing or invalid version"))
+	if err := serde.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("invalid policy.json: %w", err)
 	}
-	if p.Version != 1 {
-		return nil, fmt.Errorf("unsupported policy version %d (this library reads version 1)", p.Version)
+	if doc.Version != 1 {
+		return nil, fmt.Errorf("unsupported policy version %d (this library reads version 1)", doc.Version)
 	}
-	for name, dst := range map[string]*[]string{"admins": &p.Admins, "gc": &p.GC} {
-		if raw, ok := fields[name]; ok {
-			if *dst, err = stringList(raw); err != nil {
-				return fail(fmt.Errorf("%s: %w", name, err))
-			}
+	p := &Policy{Version: doc.Version, Admins: doc.Admins, GC: doc.GC, Branches: map[string]Rule{}}
+	if doc.Readers != nil {
+		p.Readers = &doc.Readers
+	}
+	for glob, rule := range doc.Branches {
+		if glob == "" || strings.Contains(glob[:len(glob)-1], "*") {
+			return nil, fmt.Errorf("branch pattern %q: use an exact name or a single trailing *", glob)
 		}
-	}
-	if raw, ok := fields["readers"]; ok {
-		readers, err := stringList(raw)
-		if err != nil {
-			return fail(fmt.Errorf("readers: %w", err))
-		}
-		p.Readers = &readers
-	}
-	if raw, ok := fields["branches"]; ok {
-		var branches map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &branches); err != nil || branches == nil {
-			return fail(errors.New("branches: want an object"))
-		}
-		for glob, rawRule := range branches {
-			if glob == "" || strings.Contains(glob[:len(glob)-1], "*") {
-				return nil, fmt.Errorf("branch pattern %q: use an exact name or a single trailing *", glob)
-			}
-			rule, err := parseRule(rawRule)
-			if err != nil {
-				return fail(fmt.Errorf("branch %q: %w", glob, err))
-			}
-			p.Branches[glob] = rule
-		}
+		p.Branches[glob] = Rule(rule)
 	}
 	return p, nil
-}
-
-func parseRule(raw json.RawMessage) (Rule, error) {
-	var rule Rule
-	fields, err := objectFields(raw)
-	if err != nil {
-		return rule, err
-	}
-	if raw, ok := fields["writers"]; ok {
-		if rule.Writers, err = stringList(raw); err != nil {
-			return rule, fmt.Errorf("writers: %w", err)
-		}
-	}
-	if raw, ok := fields["required_checks"]; ok {
-		if rule.RequiredChecks, err = stringList(raw); err != nil {
-			return rule, fmt.Errorf("required_checks: %w", err)
-		}
-	}
-	// serde reads a null Option as absent.
-	if raw, ok := fields["approvals"]; ok && string(bytes.TrimSpace(raw)) != "null" {
-		var n uint32
-		if json.Unmarshal(raw, &n) != nil {
-			return rule, errors.New("approvals: want a non-negative integer")
-		}
-		rule.Approvals = &n
-	}
-	return rule, nil
 }
 
 func (c Caller) isAny(who []string) bool {

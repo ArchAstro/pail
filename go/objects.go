@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ArchAstro/pail/go/internal/serde"
 )
 
 // Commits and refs (src/objects.rs). A commit is an immutable JSON object named by its
@@ -102,10 +104,7 @@ func DecodeCommit(id Hash, data []byte) (*Commit, error) {
 		return nil, fmt.Errorf("%w: commit hash mismatch: expected %s, got %s", ErrCorrupt, id, got)
 	}
 	var c Commit
-	if err := json.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("%w: commit %s: %w", ErrCorrupt, id.Short(), err)
-	}
-	if err := requireFields(data, "root", "generation", "author", "message"); err != nil {
+	if err := serde.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("%w: commit %s: %w", ErrCorrupt, id.Short(), err)
 	}
 	if string(c.Changes) == "null" {
@@ -225,16 +224,17 @@ func EncodeChanges(changes map[string]FileChange) (json.RawMessage, error) {
 // ParseChanges reads a commit's change list.
 func ParseChanges(raw json.RawMessage) (map[string]FileChange, error) {
 	type wireState struct {
-		K string          `json:"k"`
-		S uint64          `json:"s"`
-		H Hash            `json:"h"`
-		L json.RawMessage `json:"l"`
+		K string `json:"k"`
+		S uint64 `json:"s"`
+		H Hash   `json:"h"`
+		// One of i (inline bytes, hex), p (pack, offset, length) and c (chunks).
+		L *map[string]json.RawMessage `json:"l"`
 	}
 	var wire map[string]struct {
 		Old *wireState `json:"old"`
 		New *wireState `json:"new"`
 	}
-	if err := json.Unmarshal(raw, &wire); err != nil {
+	if err := serde.Unmarshal(raw, &wire); err != nil {
 		return nil, fmt.Errorf("%w: change list: %w", ErrCorrupt, err)
 	}
 	conv := func(w *wireState) (*FileState, error) {
@@ -252,38 +252,43 @@ func ParseChanges(raw json.RawMessage) (map[string]FileChange, error) {
 		default:
 			return nil, fmt.Errorf("%w: file kind %q", ErrCorrupt, w.K)
 		}
-		if len(w.L) == 0 || string(w.L) == "null" {
+		if w.L == nil {
 			return s, nil
 		}
-		var loc struct {
-			I *string               `json:"i"`
-			P *[3]json.RawMessage   `json:"p"`
-			C *[][2]json.RawMessage `json:"c"`
+		if len(*w.L) != 1 {
+			return nil, fmt.Errorf("%w: a file location of %d kinds", ErrCorrupt, len(*w.L))
 		}
-		if err := json.Unmarshal(w.L, &loc); err != nil {
-			return nil, fmt.Errorf("%w: file location: %w", ErrCorrupt, err)
-		}
-		switch {
-		case loc.I != nil:
-			b, err := hex.DecodeString(*loc.I)
-			if err != nil {
-				return nil, fmt.Errorf("%w: inline bytes: %w", ErrCorrupt, err)
-			}
-			s.Loc = Loc{Kind: Inline, Data: b}
-		case loc.P != nil:
-			s.Loc = Loc{Kind: Packed}
-			if err := unmarshalAll(loc.P[:], &s.Loc.Pack, &s.Loc.Off, &s.Loc.Len); err != nil {
-				return nil, err
-			}
-		case loc.C != nil:
-			s.Loc = Loc{Kind: Chunked, Chunks: make([]ChunkRef, len(*loc.C))}
-			for i, c := range *loc.C {
-				if err := unmarshalAll(c[:], &s.Loc.Chunks[i].Hash, &s.Loc.Chunks[i].Len); err != nil {
-					return nil, err
+		for kind, raw := range *w.L {
+			var err error
+			switch kind {
+			case "i":
+				var h string
+				s.Loc.Kind = Inline
+				if err = serde.Unmarshal(raw, &h); err == nil {
+					s.Loc.Data, err = hex.DecodeString(h)
 				}
+			case "p":
+				var p [3]json.RawMessage
+				s.Loc.Kind = Packed
+				if err = serde.Unmarshal(raw, &p); err == nil {
+					err = unmarshalAll(p[:], &s.Loc.Pack, &s.Loc.Off, &s.Loc.Len)
+				}
+			case "c":
+				var cs [][2]json.RawMessage
+				s.Loc.Kind = Chunked
+				err = serde.Unmarshal(raw, &cs)
+				s.Loc.Chunks = make([]ChunkRef, len(cs))
+				for i, c := range cs {
+					if err == nil {
+						err = unmarshalAll(c[:], &s.Loc.Chunks[i].Hash, &s.Loc.Chunks[i].Len)
+					}
+				}
+			default:
+				err = fmt.Errorf("unknown kind %q", kind)
 			}
-		default:
-			return nil, fmt.Errorf("%w: file location %s", ErrCorrupt, w.L)
+			if err != nil {
+				return nil, fmt.Errorf("%w: file location: %w", ErrCorrupt, err)
+			}
 		}
 		return s, nil
 	}
@@ -304,8 +309,8 @@ func ParseChanges(raw json.RawMessage) (map[string]FileChange, error) {
 
 func unmarshalAll(raw []json.RawMessage, into ...any) error {
 	for i, v := range into {
-		if err := json.Unmarshal(raw[i], v); err != nil {
-			return fmt.Errorf("%w: %w", ErrCorrupt, err)
+		if err := serde.Unmarshal(raw[i], v); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -404,29 +409,10 @@ func (r *RefValue) Encode() []byte {
 // DecodeRef reads a ref's body.
 func DecodeRef(data []byte) (*RefValue, error) {
 	var r RefValue
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("%w: ref: %w", ErrCorrupt, err)
-	}
-	if err := requireFields(data, "commit"); err != nil {
+	if err := serde.Unmarshal(data, &r); err != nil {
 		return nil, fmt.Errorf("%w: ref: %w", ErrCorrupt, err)
 	}
 	return &r, nil
-}
-
-// requireFields checks that a JSON object has each field, spelled exactly: serde refuses
-// a document without them, where encoding/json would leave zero values (and would match
-// "Commit" for "commit").
-func requireFields(data []byte, names ...string) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	for _, n := range names {
-		if v, ok := fields[n]; !ok || string(v) == "null" {
-			return fmt.Errorf("missing field `%s`", n)
-		}
-	}
-	return nil
 }
 
 // Rewrite is a rewrite of a branch, kept at reflog/<branch>/<id>.

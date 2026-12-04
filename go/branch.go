@@ -2,10 +2,10 @@ package pail
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
+	"github.com/ArchAstro/pail/go/internal/serde"
 	"github.com/ArchAstro/pail/go/store"
 )
 
@@ -142,10 +142,7 @@ func (r *Repo) readRewrite(ctx context.Context, branch, id string) (*Rewrite, er
 		return nil, err
 	}
 	var rw Rewrite
-	if err := json.Unmarshal(data, &rw); err != nil {
-		return nil, fmt.Errorf("%w: rewrite %s/%s: %w", ErrCorrupt, branch, id, err)
-	}
-	if err := requireFields(data, "old", "new"); err != nil {
+	if err := serde.Unmarshal(data, &rw); err != nil {
 		return nil, fmt.Errorf("%w: rewrite %s/%s: %w", ErrCorrupt, branch, id, err)
 	}
 	return &rw, nil
