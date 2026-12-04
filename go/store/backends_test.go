@@ -183,3 +183,34 @@ func TestS3NotModifiedOnCreateMeansItExists(t *testing.T) {
 		t.Fatalf("created=%v %v", created, err)
 	}
 }
+
+// Listings take every page, and one cut short without a way to the rest is an error: the
+// exclusive lease of a gc may be in what is missing.
+func TestListingsAreWhole(t *testing.T) {
+	pages := func(last string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("continuation-token") == "" {
+				w.Write([]byte(`<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken><Contents><Key>p/locks/a</Key></Contents></ListBucketResult>`))
+				return
+			}
+			w.Write([]byte(`<ListBucketResult><IsTruncated>` + last + `</IsTruncated><Contents><Key>p/locks/b</Key></Contents></ListBucketResult>`))
+		}
+	}
+	for _, last := range []string{"false", "true"} {
+		srv := httptest.NewServer(pages(last))
+		defer srv.Close()
+		gcs, err := Open(context.Background(), "gs://bucket/p", Options{GCSBaseURL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, s := range map[string]*Store{"gcs": gcs, "s3": s3At(t, pages(last))} {
+			got, err := s.List(context.Background(), "locks/")
+			if last == "false" && (err != nil || len(got) != 2) {
+				t.Errorf("%s: %v %v", name, got, err)
+			}
+			if last == "true" && err == nil {
+				t.Errorf("%s: part of a listing passed for all of it: %v", name, got)
+			}
+		}
+	}
+}
