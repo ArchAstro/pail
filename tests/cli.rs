@@ -3545,3 +3545,25 @@ fn symlink_targets_need_not_be_utf8() {
     pail(&t, &["clone", &store, "c"]);
     assert_eq!(std::fs::read_link(t.join("c/l")).unwrap(), target);
 }
+
+/// Paths are UTF-8 in pail. A file whose name isn't must not be passed over in silence.
+#[test]
+fn files_with_names_that_are_not_utf8_are_reported() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    if std::fs::write(a.join(odd), "mine").is_err() {
+        return; // APFS takes only UTF-8 names
+    }
+    let st = pail(&a, &["status"]);
+    assert!(st.contains("not UTF-8") && !st.contains("clean"), "{st}");
+    let err = pail_fails(&a, &["add", "-A"]);
+    assert!(err.contains("not UTF-8"), "{err}");
+    let o = cmd(&a, &["add"]).arg(odd).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{o:?}"); // a usage error, no panic
+    // Others can still be added by name.
+    write(&a.join("plain"), "p");
+    pail(&a, &["add", "plain"]);
+    pail(&a, &["commit", "-m", "plain"]);
+}
