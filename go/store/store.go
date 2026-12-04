@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -114,6 +115,28 @@ type Store struct {
 	URL string
 }
 
+// fileDir is the directory a file URL names to the Rust pail (url::Url::path): the path as
+// written, with a few characters escaped, so file:///a/my%20repo and file:///a/my repo are both
+// the directory "my%20repo". A path that its parser would rewrite is refused.
+func fileDir(u *url.URL) (string, error) {
+	path := u.RawPath // as written, if not as u.EscapedPath() would write it
+	if path == "" {
+		path = u.EscapedPath()
+	}
+	if strings.Contains(path, "\\") || strings.Contains(strings.ToLower(path), "%2e") || strings.HasSuffix(u.Path, " ") {
+		return "", fmt.Errorf("store path %q: no backslashes, %%2e or space at the end", path)
+	}
+	var b strings.Builder
+	for _, c := range []byte(path) {
+		if c <= ' ' || c >= 0x7f || strings.IndexByte("\"<>`{}", c) >= 0 {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return filepath.Clean(b.String()), nil
+}
+
 // Open opens file:///abs/dir, s3://bucket/prefix, gs://bucket/prefix or memory://name.
 func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
 	u, err := url.Parse(rawURL)
@@ -124,9 +147,10 @@ func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
 	var b Backend
 	switch u.Scheme {
 	case "file":
-		// The path as written, percent escapes and all, as the Rust pail takes it
-		// (url::Url::path): file:///a/my%20repo is the directory "my%20repo".
-		b, err = NewFile(u.EscapedPath())
+		var dir string
+		if dir, err = fileDir(u); err == nil {
+			b, err = NewFile(dir)
+		}
 		prefix = ""
 	case "memory":
 		b, prefix = NewMemory(), ""
