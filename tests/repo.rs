@@ -698,9 +698,21 @@ async fn combining_never_lands_a_conflicting_intent() {
 /// Leave `delta` on `base` as a writer that died while combining does: an intent on `branch`
 /// that nobody withdraws. Returns its key.
 async fn leave_intent(repo: &Repo, branch: &str, base: Option<Hash>, delta: &Delta) -> String {
+    leave_intent_after(repo, branch, base, delta, std::time::Duration::ZERO).await
+}
+
+/// [`leave_intent`] by a writer whose clock is `ahead`: its intents sort after a live one's.
+async fn leave_intent_after(
+    repo: &Repo,
+    branch: &str,
+    base: Option<Hash>,
+    delta: &Delta,
+    ahead: std::time::Duration,
+) -> String {
     let made = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
+        .unwrap()
+        + ahead;
     let id = format!("{:020}-deadbeef", made.as_nanos());
     let puts = encode_page(&Page::Leaf(delta.values().flatten().cloned().collect()));
     let intent = serde_json::json!({
@@ -740,6 +752,8 @@ async fn an_intent_whose_objects_are_gone_does_not_land() {
         ("chunks/", &chunked),
         ("commits/", "small"),
         ("pages/", "small"),
+        ("damaged commits/", "small"),
+        ("damaged pages/", "small"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("file://{}", dir.path().join("bucket").display());
@@ -760,12 +774,17 @@ async fn an_intent_whose_objects_are_gone_does_not_land() {
         leave_intent(&dead, "main", Some(base), &delta).await;
         match gone {
             "nothing" => {}
-            "commits/" | "pages/" => {
-                let key = match gone {
-                    "commits/" => format!("commits/{}", base.hex()),
-                    _ => format!("pages/{}", dead.commit_obj(&base).await.unwrap().root.hex()),
+            "commits/" | "pages/" | "damaged commits/" | "damaged pages/" => {
+                let key = if gone.ends_with("commits/") {
+                    format!("commits/{}", base.hex())
+                } else {
+                    format!("pages/{}", dead.commit_obj(&base).await.unwrap().root.hex())
                 };
-                dead.store.delete(&key).await.unwrap();
+                if gone.starts_with("damaged") {
+                    dead.store.put(&key, Bytes::from("junk")).await.unwrap();
+                } else {
+                    dead.store.delete(&key).await.unwrap();
+                }
             }
             _ => {
                 let (key, _) = dead.store.list(gone).await.unwrap().pop().unwrap();
@@ -789,6 +808,31 @@ async fn an_intent_whose_objects_are_gone_does_not_land() {
         };
         assert_eq!(files, want, "{gone} gone");
     }
+}
+
+/// A writer whose intent landed among more than a ref remembers is told so, not of a conflict
+/// with its own change.
+#[tokio::test]
+async fn a_landed_intent_is_remembered_however_many_are_pending() {
+    let (_d, repo) = temp_repo();
+    let d0 = put_files(&repo, &[("seed.txt", "s")]).await;
+    let c0 = repo.commit(req("main", None, d0, "init")).await.unwrap();
+    let ahead = std::time::Duration::from_secs(60);
+    for i in 0..600 {
+        let d = put_files(&repo, &[(&format!("f{i:03}"), "x")]).await;
+        leave_intent_after(&repo, "main", Some(c0.commit), &d, ahead).await;
+    }
+    let d = put_files(&repo, &[("mine.txt", "m")]).await;
+    let out = repo
+        .commit(req("main", Some(c0.commit), d, "mine"))
+        .await
+        .unwrap();
+    assert!(out.recent.iter().any(|l| l.commit == out.commit));
+    assert!(
+        out.recent.len() <= 256,
+        "{} landed at once",
+        out.recent.len()
+    );
 }
 
 /// An intent that cannot be read is its writer's to report: it does not fail others.
