@@ -214,7 +214,7 @@ func TestDocumentsAreReadAsSerdeReadsThem(t *testing.T) {
 		t.Error(err)
 	}
 	state := `{"k":"f","s":1,"h":"` + a.Hex() + `","l":%s}`
-	for _, loc := range []string{`{}`, `{"i":"00","c":[]}`, `{"p":["` + b.Hex() + `",0,1,2]}`, `{"c":[["` + b.Hex() + `"]]}`, `{"I":"00"}`, `{"i":null}`} {
+	for _, loc := range []string{`{}`, `{"i":"00","c":[]}`, `{"i":"00","i":"01"}`, `[]`, `{"p":["` + b.Hex() + `",0,1,2]}`, `{"c":[["` + b.Hex() + `"]]}`, `{"I":"00"}`, `{"i":null}`} {
 		if _, err := ParseChanges(fmt.Appendf(nil, `{"p":{"new":`+state+`}}`, loc)); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("location %s: %v", loc, err)
 		}

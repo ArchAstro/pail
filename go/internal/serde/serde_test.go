@@ -29,6 +29,8 @@ func TestUnmarshal(t *testing.T) {
 	for in, want := range map[string]doc{
 		`{"id":"a"}`: {ID: "a"},
 		" { \"id\" : \"a\" , \"ID\" : 3 , \"other\" : [ { \"a\\\"\" : \"]\" } , 1 ] , \"n\" : 4294967295 } ": {ID: "a", N: 4294967295},
+		`{"x":"a,\"}]","id":"a","y":["s","t"],"raw":"r","z":""}`:                                             {ID: "a", Raw: json.RawMessage(`"r"`)},
+		`{"x":"\ud800","id":"a"}`:                                {ID: "a"}, // ignored, so not decoded: as serde does
 		`{"id":"a","x":1,"x":2}`:                                 {ID: "a"},
 		`{"id":"a","epoch":18446744073709551615,"name":null}`:    {ID: "a", inner: inner{Epoch: 1<<64 - 1}},
 		`{"id":"","name":"x\n 😀\"\/"}`:                           {inner: inner{Name: &name}},
