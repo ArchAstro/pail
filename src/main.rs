@@ -726,11 +726,11 @@ enum WtCmd {
     },
     /// List working copies of this store on this machine.
     List,
-    /// Delete a working copy (refuses if it has uncommitted changes unless --force).
+    /// Delete a working copy (refuses if it has uncommitted changes or untracked files unless --force).
     Remove {
         /// The working copy to delete.
         path: PathBuf,
-        /// Delete even with uncommitted changes.
+        /// Delete even with uncommitted changes or untracked files.
         #[arg(long)]
         force: bool,
     },
@@ -2501,11 +2501,15 @@ async fn run(cli: Cli) -> Result<()> {
             if wt.root != root {
                 bail!("{} is not the root of a working copy", path.display());
             }
-            if !force && !wt.status().await?.is_clean() {
-                bail!(
-                    "{} has uncommitted changes (use --force to delete anyway)",
-                    root.display()
-                );
+            if !force {
+                let st = wt.status().await?;
+                let changed = st.staged.iter().chain(&st.unstaged).map(|(p, _)| p);
+                if let Some(p) = changed.chain(&st.untracked).next() {
+                    bail!(
+                        "{} has uncommitted changes or untracked files, such as {p} (use --force to delete anyway)",
+                        root.display()
+                    );
+                }
             }
             if cwd()?.starts_with(&root) {
                 bail!("can't remove the working copy you are in");

@@ -3495,3 +3495,21 @@ fn commands_at_once_in_one_working_copy() {
     assert_eq!(pail(&a, &["diff", "--staged"]), "A later\n");
     assert!(!pail(&t, &["--store", &store, "ls", "-r"]).contains("later"));
 }
+
+#[test]
+fn worktree_remove_keeps_untracked_files() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    write(&a.join(".gitignore"), "target/\n");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "ignore"]);
+    pail(&a, &["worktree", "add", "../wt"]);
+    write(&t.join("wt/target/out"), "build output");
+    write(&t.join("wt/new-module"), "never added");
+    let err = pail_fails(&a, &["worktree", "remove", "../wt"]);
+    assert!(err.contains("new-module"), "{err}");
+    assert_eq!(read(&t.join("wt/new-module")), "never added");
+    std::fs::remove_file(t.join("wt/new-module")).unwrap();
+    pail(&a, &["worktree", "remove", "../wt"]);
+    assert!(!t.join("wt").exists());
+}
