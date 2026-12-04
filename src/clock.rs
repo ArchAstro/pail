@@ -6,7 +6,8 @@
 //!    jump of the wall clock cannot make a stale lease look fresh, and it counts the time the
 //!    machine was asleep: the others' clocks went on, and stopped seeing the lease.
 //! 2. [`Clock::unix_secs`]: the age of *another* holder's lease, against the store's
-//!    LastModified. The only clock the two sides share, however far apart they are.
+//!    LastModified, unless the lister's own lease shows this clock to be ahead of the store's
+//!    (`lease::others`).
 //! 3. [`Clock::sleep`]: the refresher's pause between rewrites.
 //!
 //! A [`Store`](crate::store::Store) carries its clock ([`Store::with_clock`]
