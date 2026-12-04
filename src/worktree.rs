@@ -209,7 +209,7 @@ fn dot(root: &Path) -> PathBuf {
 
 fn read_json<T: for<'a> Deserialize<'a>>(p: &Path) -> Result<T> {
     let b = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
-    Ok(serde_json::from_slice(&b)?)
+    serde_json::from_slice(&b).with_context(|| format!("{} is damaged", p.display()))
 }
 
 fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
