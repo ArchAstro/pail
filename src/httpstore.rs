@@ -38,6 +38,9 @@ use crate::creds::BearerProvider;
 
 const STORE: &str = "pail https";
 
+/// For a swap or a delete: both are small.
+const CAS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Serialize, Deserialize)]
 pub struct ListEntry {
     pub key: String,
@@ -183,7 +186,9 @@ impl ObjectStore for HttpStore {
         req = match opts.mode {
             PutMode::Overwrite => req,
             PutMode::Create => req.header(IF_NONE_MATCH, "*"),
-            PutMode::Update(v) => req.header(
+            // A swap still under way when its writer's lease goes stale could land on what gc
+            // has deleted since: give up long before that. (The cloud SDKs do, by default.)
+            PutMode::Update(v) => req.timeout(CAS_TIMEOUT).header(
                 IF_MATCH,
                 v.e_tag.ok_or_else(|| generic("update without a version"))?,
             ),
@@ -284,7 +289,13 @@ impl ObjectStore for HttpStore {
                 let me = me.clone();
                 async move {
                     let p = p?;
-                    match me.send(me.client.delete(me.url(&p)), p.as_ref()).await {
+                    match me
+                        .send(
+                            me.client.delete(me.url(&p)).timeout(CAS_TIMEOUT),
+                            p.as_ref(),
+                        )
+                        .await
+                    {
                         Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(p),
                         Err(e) => Err(e),
                     }
