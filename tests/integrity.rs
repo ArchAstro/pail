@@ -583,6 +583,28 @@ async fn a_cancelled_write_lets_go_of_its_lease() {
     panic!("the lease is still held");
 }
 
+/// A draft edit that stalled past its lease does not write the draft: gc may have deleted what
+/// it uploaded (or found already there) since.
+#[tokio::test]
+async fn a_stale_edit_does_not_write_the_draft() {
+    let (_d, url) = bucket();
+    let clock = TestClock::new(0);
+    let repo = Repo::with_store(Store::open(&url).unwrap().with_clock(clock.clone()), None);
+    commit(&repo, "main", None, &[("a", "a")]).await;
+    let draft = pail::draft::Draft::new(&repo, "main", "d").unwrap();
+    let files = vec![pail::draft::file("b", big("b"))];
+    let mut edit = pail::draft::Edit::new(draft.clone(), files, vec![]).unwrap();
+    edit.lease().await.unwrap();
+    edit.upload().await.unwrap();
+    edit.read().await.unwrap();
+    clock.passed.fetch_add(3600, Ordering::SeqCst);
+    collect(&client(&url)).await.ok();
+    edit.write()
+        .await
+        .expect_err("a stale edit wrote the draft");
+    assert!(draft.load().await.unwrap().is_none());
+}
+
 // ---------- replies ----------
 
 /// Refuses the first swap of `refs/main` made while armed, though it was done.

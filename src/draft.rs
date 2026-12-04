@@ -401,6 +401,8 @@ impl<'r> Edit<'r> {
             doc.changes.insert(p.clone(), None);
         }
         let expected = seen.as_ref().map(|(_, v)| v.clone());
+        // As before a ref swap: if the lease went stale, gc may have deleted the files.
+        self.draft.repo.check_lease()?;
         match self.draft.swap(&doc, expected.as_ref()).await? {
             Some(_) => {
                 self.release().await;
