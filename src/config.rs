@@ -29,6 +29,8 @@ pub enum Scope {
 pub struct File {
     pub path: Option<PathBuf>,
     lines: Vec<Line>,
+    /// Why the file could not be read as it is: it must not be written back then.
+    unreadable: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -128,12 +130,26 @@ impl File {
                 });
             }
         }
-        File { path: None, lines }
+        File {
+            path: None,
+            lines,
+            unreadable: None,
+        }
     }
 
     pub fn load(path: &Path) -> File {
-        let mut f = File::parse(&std::fs::read_to_string(path).unwrap_or_default());
+        let (bytes, mut unreadable) = match std::fs::read(path) {
+            Ok(b) => (b, None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (vec![], None),
+            Err(e) => (vec![], Some(e.to_string())),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if matches!(text, std::borrow::Cow::Owned(_)) {
+            unreadable = Some("it is not UTF-8".into());
+        }
+        let mut f = File::parse(&text);
         f.path = Some(path.to_path_buf());
+        f.unreadable = unreadable;
         f
     }
 
@@ -159,6 +175,11 @@ impl File {
 
     pub fn save(&self) -> Result<()> {
         let p = self.path.as_ref().context("config file has no path")?;
+        if let Some(why) = &self.unreadable {
+            bail!("not changing {}: {why}", p.display());
+        }
+        // A config kept elsewhere (dotfiles) is a symlink: write the file, not over the link.
+        let p = &std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
