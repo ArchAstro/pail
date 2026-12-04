@@ -455,3 +455,43 @@ func TestFileStoreBranchesUnderBranches(t *testing.T) {
 		t.Errorf("a is at %s", got.Short())
 	}
 }
+
+// No change adds a path that the Rust pail's checkout refuses, but one that a tree has from
+// before can be changed and deleted.
+func TestPathsNoCheckoutWritesAreRefused(t *testing.T) {
+	ctx := t.Context()
+	for _, path := range []string{"", "/a", "a//b", "a/", "./a", "a/../b", "..", "a\x00b", ".git/config", "a/.GIT/x", ".pail", "a/.Pail/hooks/x"} {
+		r := memRepo()
+		if _, err := r.CommitChanges(ctx, "main", Hash{}, map[string]FileEdit{path: {Data: []byte("x")}}, CommitFields{}); err == nil {
+			t.Errorf("%q was committed", path)
+		}
+	}
+	r := memRepo()
+	base, err := r.CommitChanges(ctx, "main", Hash{}, map[string]FileEdit{".gitignore": {Data: []byte("x")}, "a.git/x": {Data: []byte("x")}, "pail": {Data: []byte("x")}}, CommitFields{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As an older client wrote it.
+	tr, err := r.treeAt(ctx, &RefValue{Commit: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := *find(tr.entries, "pail")
+	e.Path = ".git/x"
+	c, err := tr.commit(Commit{Message: "old"}, map[string]*Entry{e.Path: &e})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := together(ctx, r.storing([]*newCommit{c}, nil)...); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CreateBranch(ctx, "old", c.id); err != nil {
+		t.Fatal(err)
+	}
+	at := c.id
+	for _, edit := range []FileEdit{{Data: []byte("y")}, {Delete: true}} {
+		if at, err = r.CommitChanges(ctx, "old", at, map[string]FileEdit{".git/x": edit}, CommitFields{}); err != nil {
+			t.Fatalf("%+v: %v", edit, err)
+		}
+	}
+}

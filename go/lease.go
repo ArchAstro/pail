@@ -29,6 +29,10 @@ const (
 	locksPrefix = "locks/"
 	// leaseTTL is how long a lease lives without a refresh, by the store's LastModified.
 	leaseTTL = 600 * time.Second
+	// maxSkew is how far ahead of the store's clock a lister's may run (SKEW in
+	// verify/bucket.qnt): a holder stops at half its lease's lifetime, long before such a lister
+	// stops seeing it.
+	maxSkew = leaseTTL / 6
 	// leaseJoin is how long operations go on joining a lease the Repo already holds. After
 	// it the next one takes a new lease, and so sees a gc that is waiting for the old one: a
 	// Repo that is never idle would otherwise keep gc out forever.
@@ -83,7 +87,7 @@ func takeLease(ctx context.Context, s *store.Store, clk clock, wait time.Duratio
 		}
 		var gc string
 		if err == nil {
-			gc, err = exclusiveLease(ctx, s, clk)
+			gc, err = exclusiveLease(ctx, s, clk, key, sent)
 		}
 		if err == nil && gc == "" {
 			l := &lease{store: s, clock: clk, key: key, taken: sent, refreshed: sent, stopped: make(chan struct{})}
@@ -97,7 +101,9 @@ func takeLease(ctx context.Context, s *store.Store, clk clock, wait time.Duratio
 			return nil, err
 		}
 		if derr != nil {
-			return nil, derr
+			// Not passed on as it is: a refusal here is not the store refusing leases (enter then
+			// writes without one), and gc is running.
+			return nil, fmt.Errorf("%w (%s), and the lease %s cannot be taken back: %v", ErrGCRunning, gc, key, derr)
 		}
 		if clk.Mono()-started >= wait {
 			return nil, fmt.Errorf("%w (%s); try again when it finishes", ErrGCRunning, gc)
@@ -109,13 +115,24 @@ func takeLease(ctx context.Context, s *store.Store, clk clock, wait time.Duratio
 	}
 }
 
-// exclusiveLease is the key of a live exclusive lease, or "".
-func exclusiveLease(ctx context.Context, s *store.Store, clk clock) (string, error) {
+// exclusiveLease is the key of a live exclusive lease, or "". mine is the caller's own lease,
+// written by a put that started at sent.
+//
+// A lease's age is the wall clock's time less its LastModified, and the margins allow for a
+// clock maxSkew ahead of the store's. One further ahead counts as that far: the store's time is
+// that of mine, in the same listing, plus how long ago it was written. So a clock that is off
+// can make a dead lease look alive, but not a live one dead.
+func exclusiveLease(ctx context.Context, s *store.Store, clk clock, mine string, sent time.Duration) (string, error) {
 	objs, err := s.List(ctx, locksPrefix)
 	if err != nil {
 		return "", err
 	}
 	now := clk.Now().Unix()
+	for _, o := range objs {
+		if o.Key == mine && !o.Modified.IsZero() {
+			now = min(now, o.Modified.Add(clk.Mono()-sent+maxSkew).Unix())
+		}
+	}
 	for _, o := range objs {
 		// A listing without a time says nothing about the lease's age: it counts as live.
 		live := o.Modified.IsZero() || now-o.Modified.Unix() <= int64(leaseTTL/time.Second)

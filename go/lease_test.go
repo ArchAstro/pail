@@ -101,6 +101,55 @@ func TestDeadExclusiveLeaseIsIgnored(t *testing.T) {
 	}
 }
 
+// aheadClock is a clock whose wall time is ahead of the store's.
+type aheadClock struct {
+	*testClock
+	by time.Duration
+}
+
+func (c aheadClock) Now() time.Time { return c.testClock.Now().Add(c.by) }
+
+// A client whose clock is wrong does not take a running gc for a dead one.
+func TestClockAheadDoesNotExpireALiveLease(t *testing.T) {
+	for _, by := range []time.Duration{0, maxSkew, leaseTTL + time.Second, 24 * time.Hour} {
+		b := newTestBucket(t)
+		r := b.repo(nil)
+		r.clock = aheadClock{b.clock, by}
+		r.LeaseWait = 0
+		b.putExclusive(t)
+		b.clock.advance(leaseTTL / 2) // as old as a live one gets
+		if err := writes["CommitChanges"](t.Context(), r, Hash{}); !errors.Is(err, ErrGCRunning) {
+			t.Errorf("%s ahead: %v, want ErrGCRunning", by, err)
+		}
+		b.clock.advance(leaseTTL)
+		if err := writes["CommitChanges"](t.Context(), r, Hash{}); err != nil {
+			t.Errorf("%s ahead, gc dead: %v", by, err)
+		}
+	}
+}
+
+// A store that lets a writer put its lease but not take it back is not one that refuses leases:
+// the writer saw that gc is running.
+func TestRefusedLeaseDeleteDoesNotLetAWriterPastGC(t *testing.T) {
+	eachWrite(t, func(t *testing.T, b *testBucket, base Hash, write func(context.Context, *Repo, Hash) error) {
+		b.putExclusive(t)
+		before := b.keys(t, "refs/")
+		r := b.repo(func(q request) error {
+			if q.is("delete", locksPrefix) {
+				return store.ErrPermission
+			}
+			return nil
+		})
+		r.LeaseWait = 0
+		if err := write(t.Context(), r, base); !errors.Is(err, ErrGCRunning) {
+			t.Errorf("%v, want ErrGCRunning", err)
+		}
+		if got := b.keys(t, "refs/"); !slices.Equal(got, before) {
+			t.Errorf("refs %v, want %v", got, before)
+		}
+	})
+}
+
 // A writer whose refreshes do not land stops swapping once its lease is older than half its
 // lifetime, before the others stop seeing it.
 func TestStaleWriterMovesNoRef(t *testing.T) {
@@ -563,7 +612,7 @@ func TestRustGCMeetsAGoLease(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := tryPail(dir, append(gc, "--wait-secs", "60")...); done <- err }()
 	eventually(t, "gc's lease", func() bool {
-		key, err := exclusiveLease(t.Context(), plain.Store, systemClock{})
+		key, err := exclusiveLease(t.Context(), plain.Store, systemClock{}, "", 0)
 		return err == nil && key != ""
 	})
 	plain.LeaseWait = 0

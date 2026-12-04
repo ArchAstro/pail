@@ -10,10 +10,12 @@ import (
 // and intent ids all read it, so a test can move time instead of waiting.
 type clock interface {
 	// Mono is a monotonic reading; only differences mean anything. How long ago this process
-	// refreshed its own lease is judged by it.
+	// refreshed its own lease is judged by it, so it counts the time the machine was asleep: the
+	// others' clocks went on, and stopped seeing the lease.
 	Mono() time.Duration
 	// Now is the wall clock. Another holder's lease is judged by it, against the store's
-	// LastModified; intents are named and aged by it.
+	// LastModified, unless the own lease shows this clock to be ahead of the store's
+	// (exclusiveLease); intents are named and aged by it.
 	Now() time.Time
 	// Sleep returns nil once d has passed, or ctx's error if it ends first.
 	Sleep(ctx context.Context, d time.Duration) error
@@ -21,9 +23,7 @@ type clock interface {
 
 type systemClock struct{}
 
-var processStart = time.Now()
-
-func (systemClock) Mono() time.Duration { return time.Since(processStart) }
+func (systemClock) Mono() time.Duration { return sinceBoot() }
 
 func (systemClock) Now() time.Time { return time.Now() }
 
