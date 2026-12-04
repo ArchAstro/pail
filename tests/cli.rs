@@ -3683,3 +3683,31 @@ fn odd_numbers_do_not_reach_gc_or_repack() {
         pail_fails(&a, &["maintenance", "repack", "--full", &mb]);
     }
 }
+
+/// Setting one key rewrites the file, so it must have been read whole.
+#[test]
+fn config_never_loses_what_it_cannot_read() {
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    let file = a.join(".pail/config");
+    let mut text = std::fs::read(&file).unwrap();
+    text.extend_from_slice(b"[user]\n\tname = J\xf6rg\n");
+    std::fs::write(&file, &text).unwrap();
+    // Reading still works: an old editor's encoding must not lock anyone out.
+    assert_eq!(pail(&a, &["config", "core.store"]), format!("{store}\n"));
+    let err = pail_fails(&a, &["config", "log.date", "iso"]);
+    assert!(err.contains("UTF-8"), "{err}");
+    assert_eq!(std::fs::read(&file).unwrap(), text);
+
+    // A config kept elsewhere stays a link to it.
+    write(&t.join("dotfiles/pail"), "[user]\n\tname = Ada\n");
+    let link = t.join("config");
+    std::os::unix::fs::symlink("dotfiles/pail", &link).unwrap();
+    let o = cmd(&t, &["config", "--global", "user.email", "a@x"])
+        .env("PAIL_CONFIG_GLOBAL", &link)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(read(&t.join("dotfiles/pail")).contains("a@x"));
+}
