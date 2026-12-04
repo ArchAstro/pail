@@ -332,6 +332,46 @@ func TestDroppedSwap(t *testing.T) {
 	}
 }
 
+// lateSwap is a bucket that the first swap of a ref reaches late: the writer gets an error, and
+// the swap takes effect when the next one arrives.
+type lateSwap struct {
+	store.Backend
+	held func()
+	done bool
+}
+
+func (b *lateSwap) Put(ctx context.Context, key string, data []byte, cond store.Cond) (store.Version, error) {
+	if strings.HasPrefix(key, "refs/") && cond.IfMatch != nil && !b.done {
+		if b.held == nil {
+			b.held = func() { b.Backend.Put(ctx, key, data, cond) }
+			return store.Version{}, errors.New("connection lost")
+		}
+		b.done = true
+		b.held()
+	}
+	return b.Backend.Put(ctx, key, data, cond)
+}
+
+// A swap that lands after the writer looked for it is in the way of the writer's next one.
+// That is no conflict: the change is on the branch.
+func TestSwapThatLandsLate(t *testing.T) {
+	mem := store.NewMemory()
+	other := NewRepo(store.New(mem, "", "memory://"))
+	base := mustCommit(t, other, "main", Hash{}, nil)
+	r := NewRepo(store.New(&lateSwap{Backend: mem}, "", "memory://"))
+	r.clock = newTestClock()
+	id := mustCommit(t, r, "main", base, edit("a", "a"))
+	if got := head(t, other, "main"); got != id {
+		t.Fatalf("main is at %s, want %s", got.Short(), id.Short())
+	}
+	if log, _ := other.Log(t.Context(), id, 10); len(log) != 2 {
+		t.Fatalf("%d commits, want 2", len(log))
+	}
+	if left, _ := other.Store.List(t.Context(), "intents/"); len(left) > 0 {
+		t.Fatalf("left behind: %v", left)
+	}
+}
+
 // A batch's swap that landed unanswered: the writer reads its intent off the ref, whether
 // its batch is still the head or not.
 func TestUnansweredBatchSwap(t *testing.T) {

@@ -127,6 +127,18 @@ func (r *Repo) CommitChanges(ctx context.Context, branch string, expected Hash, 
 	err := r.leased(ctx, func(l *lease) (err error) {
 		w.lease = l
 		id, err = w.run(ctx, edits)
+		if errors.Is(err, ErrConflict) {
+			// What is in the way may be this very change: a swap that went unanswered can reach
+			// the store after the look at the branch that followed it.
+			for _, s := range w.unanswered {
+				if landed, lerr := r.landedSince(ctx, branch, s.Commit, s.Lineage); lerr != nil {
+					return errors.Join(lerr, errors.New("a swap of "+branch+" went unanswered and may have landed"))
+				} else if landed {
+					id, err = s.Commit, nil
+					break
+				}
+			}
+		}
 		return err
 	})
 	if err != nil {
@@ -146,6 +158,8 @@ type commitWriter struct {
 	fields   Commit
 	// started is when the deadline counts from.
 	started time.Duration
+	// unanswered are the direct swaps sent whose outcome the branch did not show.
+	unanswered []RefValue
 }
 
 func (w *commitWriter) run(ctx context.Context, edits map[string]FileEdit) (Hash, error) {
@@ -247,6 +261,7 @@ func (w *commitWriter) run(ctx context.Context, edits map[string]FileEdit) (Hash
 			if landed {
 				return c.id, nil
 			}
+			w.unanswered = append(w.unanswered, next)
 			if attempt >= directAttempts {
 				return Hash{}, err
 			}
