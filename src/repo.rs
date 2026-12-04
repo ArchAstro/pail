@@ -264,21 +264,25 @@ pub struct MovedError {
     pub now: Hash,
 }
 
-/// A change that no tree may have: a path that no working copy can hold, or a file where the
-/// tree has a directory.
+/// A change that is refused whatever the branch has: it adds a path that no checkout writes,
+/// or a file where the tree has a directory.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct InvalidChangeError(pub String);
 
-/// Why `path` may not be in a tree, if so: it is not a plain relative path, or it is pail's own
-/// directory in a working copy, where a checkout would write hooks and state.
+/// Why no change may add `path`, if so: no checkout writes a path that is not a plain relative
+/// one, or that is under a `.pail` or a `.git`, whose config and hooks name programs to run.
+/// (Ignoring case, as some file systems do.)
 pub(crate) fn bad_path(path: &str) -> Option<&'static str> {
     if path.contains('\0') {
         Some("has a NUL")
     } else if path.split('/').any(|s| matches!(s, "" | "." | "..")) {
         Some("is not a plain relative path")
-    } else if path.split('/').next() == Some(crate::local::DOT) {
-        Some("is pail's own")
+    } else if path
+        .split('/')
+        .any(|s| s.eq_ignore_ascii_case(crate::local::DOT) || s.eq_ignore_ascii_case(".git"))
+    {
+        Some("is in a .pail or .git directory")
     } else {
         None
     }
@@ -1385,6 +1389,20 @@ impl Repo {
         })
     }
 
+    /// Fail with [`InvalidChangeError`] if `delta` adds a path to tree `root` that no checkout
+    /// writes ([`bad_path`]). For new changes only: a tree that has one already can be read,
+    /// changed and rid of it, and a commit that added one can be made again by a rewrite.
+    pub(crate) async fn check_paths(&self, root: Hash, delta: &Delta) -> Result<()> {
+        for (path, _) in delta.iter().filter(|(_, e)| e.is_some()) {
+            if let Some(why) = bad_path(path)
+                && self.get_entry(root, path).await?.is_none()
+            {
+                return Err(InvalidChangeError(format!("cannot commit {path:?}: it {why}")).into());
+            }
+        }
+        Ok(())
+    }
+
     /// Fail with [`InvalidChangeError`] if `delta` on tree `root` is one that no tree may have.
     pub(crate) async fn check_tree(&self, root: Hash, delta: &Delta) -> Result<()> {
         for (path, e) in delta {
@@ -1394,7 +1412,7 @@ impl Repo {
             } else if matches!(e.loc, Loc::Unresolved) {
                 Some("has no known location")
             } else {
-                bad_path(path)
+                None
             };
             if let Some(wrong) = wrong {
                 return Err(
@@ -2345,6 +2363,7 @@ impl Repo {
         // Swaps that did not win, and the lineage they were made at (see `landed_of`).
         let mut tried: Vec<(Hash, Lineage)> = vec![];
         let base_root = self.root_of(req.base).await?;
+        self.check_paths(base_root, &req.delta).await?;
         let started = std::time::Instant::now();
         let mut pages_written = 0;
         let fields = CommitFields {
@@ -2953,19 +2972,27 @@ impl Repo {
             // conflict itself.
             let applies = async {
                 let base_root = self.root_of(intent.base).await?;
+                if other {
+                    self.check_paths(base_root, &delta).await?;
+                }
                 self.check_disjoint(branch, base_root, Some(parent), &delta)
                     .await
             };
             if let Err(e) = applies.await {
                 let base_gone = other && e.downcast_ref::<NotStoredError>().is_some();
-                if !base_gone && e.downcast_ref::<ConflictError>().is_none() {
+                let invalid = other && e.downcast_ref::<InvalidChangeError>().is_some();
+                if !base_gone && !invalid && e.downcast_ref::<ConflictError>().is_none() {
                     return Err(e);
                 }
                 combine_trace(|| {
                     format!(
                         "skip {} ({}) base {:?} parent {}",
                         intent.id,
-                        if base_gone { "base gone" } else { "conflict" },
+                        match (base_gone, invalid) {
+                            (true, _) => "base gone",
+                            (_, true) => "invalid",
+                            _ => "conflict",
+                        },
                         intent.base.map(|h| h.short()),
                         parent.short()
                     )
