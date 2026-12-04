@@ -1473,8 +1473,13 @@ async fn run(cli: Cli) -> Result<()> {
             pail::objects::validate_branch(&branch)?;
             let store = pail::rev::store_url(&store)?;
             let repo = Repo::remote(&store)?;
-            if repo.read_ref(&branch).await?.is_some() {
-                bail!("{store} already has branch {branch}");
+            let who = cfg.identity("author")?;
+            let committer = cfg.identity("committer")?;
+            // A HEAD alone is an init that died before its commit: finish it.
+            // (`_policy` and the like may be there first.)
+            let refs = repo.list_refs().await?;
+            if let Some((b, _)) = refs.iter().find(|(b, _)| !b.starts_with('_')) {
+                bail!("{store} is a repository already (it has branch {b})");
             }
             // The default branch a bare read (`--store`) starts from.
             let head = serde_json::to_vec(&pail::rev::StoreHead {
@@ -1483,8 +1488,6 @@ async fn run(cli: Cli) -> Result<()> {
             repo.store
                 .put(pail::rev::STORE_HEAD_KEY, head.into())
                 .await?;
-            let who = cfg.identity("author")?;
-            let committer = cfg.identity("committer")?;
             let date = now_date();
             let out = repo
                 .commit(CommitRequest {
