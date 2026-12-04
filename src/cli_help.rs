@@ -59,6 +59,7 @@ Access
 Repository
   config [<key> [<value>]]  Options, as `git config` (user.name, core.hooksPath, …)
   gc                        Delete unreachable objects past a grace period
+  fsck                      Check that everything branches reach is stored and undamaged
   maintenance repack        Merge a branch tip's small packs (faster cold reads)
   inspect                   Browse the physical data model in a browser
 
@@ -265,6 +266,13 @@ new commits wait for it, so it never deletes what a commit in flight is about to
 --dry-run takes no lease and deletes nothing.
   pail gc --dry-run
   pail gc --grace-hours 24 --wait-secs 300";
+
+pub const FSCK: &str = "\
+Reads every commit and manifest page the branches reach and checks each against its hash,
+and that every pack and chunk files name is stored. --contents also reads every file.
+It changes nothing, and exits 1 if it finds a problem, naming each.
+  pail fsck
+  pail fsck --contents gs://bucket/repo";
 
 pub const MAINTENANCE: &str = "\
 Housekeeping that changes how a branch's data is stored, never what it holds.

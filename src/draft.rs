@@ -197,7 +197,8 @@ impl<'r> Draft<'r> {
         match self.repo.store.get_opt(&self.key()).await? {
             None => Ok(None),
             Some((b, v)) => Ok(Some((
-                serde_json::from_slice(&b).with_context(|| format!("reading {}", self.key()))?,
+                crate::format::decode(&self.key(), &b)
+                    .with_context(|| format!("reading {}", self.key()))?,
                 v,
             ))),
         }
@@ -892,7 +893,7 @@ pub async fn live_entries(repo: &Repo) -> Result<Vec<Entry>> {
             continue;
         };
         let doc: DraftDoc =
-            serde_json::from_slice(&b).with_context(|| format!("reading {}", o.key))?;
+            crate::format::decode(&o.key, &b).with_context(|| format!("reading {}", o.key))?;
         if doc.is_live() {
             out.extend(
                 doc.changes

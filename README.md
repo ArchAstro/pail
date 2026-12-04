@@ -264,6 +264,20 @@ commit stores at most its budget of extra bytes. `maintenance.amortize = false` 
 `maintenance.amortizeSmallPacks` sets the trigger (0 = off) and `maintenance.amortizeFactor`
 the multiple of new bytes. Modelled in `verify/` ("Amortized compaction").
 
+## Checking a repository
+
+```sh
+pail fsck                          # every commit and page, and that packs and chunks are there
+pail fsck --contents gs://bucket/repo   # also read every file and check its hash
+```
+
+`fsck` changes nothing, takes no lease, and exits 1 if it finds a problem. It starts from the
+branches, rewrite records and open drafts. Files, pages and commits are also checked against
+their hashes whenever they are read.
+
+[docs/format.md](docs/format.md) describes the stored format, what may change in it without a
+new version, and how to make one.
+
 ## Inspecting the physical model
 
 ```sh

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
 	"unicode/utf8"
 
 	"lukechampine.com/blake3"
@@ -240,6 +241,9 @@ func (r *reader) key(prev string) string {
 // against the bytes left, sorted keys, pack indexes, and no trailing bytes.
 func DecodePage(raw []byte) (*Page, error) {
 	p, err := decodePage(raw)
+	if errors.Is(err, ErrFormat) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: page: %w", ErrCorrupt, err)
 	}
@@ -252,7 +256,7 @@ func decodePage(raw []byte) (*Page, error) {
 		return nil, errors.New("not a page")
 	}
 	if v := r.u8(); r.err == nil && v != pageFormat {
-		return nil, fmt.Errorf("unsupported page version %d", v)
+		return nil, unsupported("a manifest page", strconv.Itoa(int(v)))
 	}
 	p := &Page{Level: r.u8()}
 	prev := ""

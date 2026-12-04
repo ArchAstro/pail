@@ -169,6 +169,9 @@ func (r *Repo) DefaultBranch(ctx context.Context) (string, error) {
 	if err != nil || !ok {
 		return "", err
 	}
+	if err := checkFormat("HEAD", data); err != nil {
+		return "", err
+	}
 	var head struct {
 		Branch string `json:"branch"`
 	}

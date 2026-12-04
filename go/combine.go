@@ -114,6 +114,9 @@ func (in *intent) encode() ([]byte, error) {
 
 // decodeIntent reads the intent stored under id.
 func decodeIntent(id string, data []byte) (*intent, error) {
+	if err := checkFormat("intent "+id, data); err != nil {
+		return nil, err
+	}
 	var w struct {
 		ID        string   `json:"id"`
 		Base      *Hash    `json:"base"`

@@ -289,7 +289,7 @@ pub(crate) fn bad_path(path: &str) -> Option<&'static str> {
 }
 
 /// The directories `path` is in, deepest first.
-fn dirs_of(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn dirs_of(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(path.rsplit_once('/'), |(d, _)| d.rsplit_once('/')).map(|(d, _)| d)
 }
 
@@ -548,8 +548,8 @@ impl Repo {
         let Some((b, v)) = self.store.get_opt(&ref_key(branch)).await? else {
             return Ok(None);
         };
-        let r: RefValue =
-            serde_json::from_slice(&b).with_context(|| format!("corrupt ref {branch}"))?;
+        let r: RefValue = crate::format::decode(&format!("branch {branch}"), &b)
+            .with_context(|| format!("cannot read ref {branch}"))?;
         if let (Some(root), Some(generation)) = (r.root, r.generation) {
             self.heads
                 .lock()
@@ -820,7 +820,8 @@ impl Repo {
     /// The rewrite record `reflog/<branch>/<id>`.
     pub async fn read_rewrite(&self, branch: &str, id: &str) -> Result<Rewrite> {
         let b = self.store.get(&reflog_key(branch, id)).await?;
-        serde_json::from_slice(&b).with_context(|| format!("corrupt rewrite record {branch}/{id}"))
+        crate::format::decode(&format!("rewrite record {branch}/{id}"), &b)
+            .with_context(|| format!("cannot read rewrite record {branch}/{id}"))
     }
 
     /// The rewrites that took `branch` from lineage `from` to `to`, oldest first: the chain
@@ -2934,7 +2935,7 @@ impl Repo {
                         return Ok::<_, anyhow::Error>(Some(mine.clone()));
                     }
                     Ok(match self.store.get_opt(&intent_key(branch, id)).await? {
-                        Some((b, _)) => serde_json::from_slice::<Intent>(&b)
+                        Some((b, _)) => crate::format::decode::<Intent>("an intent", &b)
                             .ok()
                             .filter(|i| i.id == *id),
                         None => None,

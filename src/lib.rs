@@ -12,6 +12,8 @@ pub mod event_sources;
 pub mod events;
 pub mod extensions;
 pub mod fetch;
+pub mod format;
+pub mod fsck;
 pub mod gc;
 pub mod gcs_emulator;
 pub mod gitcmd;

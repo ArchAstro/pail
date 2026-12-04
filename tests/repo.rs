@@ -880,7 +880,7 @@ async fn a_failed_round_withdraws_its_intent() {
         }
     );
     let err = result.unwrap_err();
-    assert!(format!("{err:#}").contains("corrupt ref"), "{err:#}");
+    assert!(format!("{err:#}").contains("cannot read ref"), "{err:#}");
     let left: Vec<String> = observer
         .list("intents/")
         .await

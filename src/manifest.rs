@@ -187,7 +187,7 @@ pub fn decode_page(buf: &[u8]) -> Result<Page> {
     }
     let version = r.u8()?;
     if version != PAGE_VERSION {
-        bail!("unsupported page version {version}");
+        return Err(crate::format::UnsupportedFormat::new("a manifest page", version).into());
     }
     let level = r.u8()?;
     let read_key = |r: &mut Reader, prev: &str| -> Result<String> {

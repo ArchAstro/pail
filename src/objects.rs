@@ -192,7 +192,7 @@ impl Commit {
             &got == expected,
             "commit hash mismatch: expected {expected}, got {got}"
         );
-        Ok(serde_json::from_slice(data)?)
+        crate::format::decode(&format!("commit {}", expected.short()), data)
     }
 
     /// The commit's changes as tree changes, in path order, if it records them.
