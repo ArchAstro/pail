@@ -3711,3 +3711,28 @@ fn config_never_loses_what_it_cannot_read() {
     assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
     assert!(read(&t.join("dotfiles/pail")).contains("a@x"));
 }
+
+#[test]
+fn unwritable_output_is_not_a_panic() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    write(&a.join("f"), "no newline");
+    pail(&a, &["add", "-A"]);
+    for args in [&["commit", "-m", "f"][..], &["status"], &["branch"], &["--help"]] {
+        // A pipe whose reader is gone.
+        let (r, w) = std::io::pipe().unwrap();
+        drop(r);
+        let o = cmd(&a, args).stdout(w).output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{args:?}");
+    }
+    let Ok(full) = std::fs::File::options().write(true).open("/dev/full") else {
+        return; // Linux only
+    };
+    for args in [&["status"][..], &["cat", "f"]] {
+        let out = full.try_clone().unwrap();
+        let o = cmd(&a, args).stdout(out).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).starts_with("error: "));
+    }
+}
