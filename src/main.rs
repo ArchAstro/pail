@@ -2184,6 +2184,10 @@ async fn run(cli: Cli) -> Result<()> {
             dry_run,
             wait_secs,
         } => {
+            // `NaN` and the like would become no grace at all.
+            if !(0.0..=1e9).contains(&grace_hours) {
+                bail!("--grace-hours must be 0 or more, not {grace_hours}");
+            }
             let repo = match store {
                 Some(s) => Repo::remote(&pail::rev::store_url(&s)?)?,
                 None => Ctx::open(None, cli.repo, ids).await?.repo,
@@ -2219,6 +2223,9 @@ async fn run(cli: Cli) -> Result<()> {
             attempts,
         }) => {
             use pail::repack::{Options, Outcome};
+            if !(target_mb > 0.0 && target_mb <= 4096.0) {
+                bail!("--target-mb must be more than 0 (and at most 4096), not {target_mb}");
+            }
             let ctx = Ctx::open(cli.store, cli.repo, ids).await?;
             let branch = match branch {
                 Some(b) => b,
@@ -2227,7 +2234,7 @@ async fn run(cli: Cli) -> Result<()> {
             let mut opts = Options::new(&branch);
             opts.full = full;
             opts.target_bytes = (target_mb * 1024.0 * 1024.0) as u64;
-            opts.min_pack_bytes = min_pack_kb << 10;
+            opts.min_pack_bytes = min_pack_kb.saturating_mul(1024);
             opts.dry_run = dry_run;
             opts.attempts = attempts;
             let date = now_date();

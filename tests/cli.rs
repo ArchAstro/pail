@@ -3662,3 +3662,24 @@ fn branch_delete_says_what_it_did() {
     assert!(out.contains(tip.trim()), "{out}");
     pail(&t, &["clone", &store, "again"]);
 }
+
+/// `NaN` parsed as a grace period meant none, and gc then deleted what it exists to spare.
+#[test]
+fn odd_numbers_do_not_reach_gc_or_repack() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    pail(&a, &["switch", "-c", "gone"]);
+    write(&a.join("f"), &"only here\n".repeat(50));
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "f"]);
+    pail(&a, &["switch", "main"]);
+    pail(&a, &["branch", "-d", "gone"]);
+    for grace in ["NaN", "-1", "-inf", "inf", "1e300"] {
+        pail_fails(&a, &["gc", "--wait-secs", "5", &format!("--grace-hours={grace}")]);
+        assert_eq!(std::fs::read_dir(t.join("bucket/packs")).unwrap().count(), 1);
+    }
+    for mb in ["NaN", "-1", "0", "inf"] {
+        let mb = format!("--target-mb={mb}");
+        pail_fails(&a, &["maintenance", "repack", "--full", &mb]);
+    }
+}
