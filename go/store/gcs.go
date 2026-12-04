@@ -254,8 +254,12 @@ func (g *GCS) List(ctx context.Context, prefix string) ([]ObjInfo, error) {
 			modified, _ := time.Parse(time.RFC3339, c.LastModified)
 			out = append(out, ObjInfo{Key: c.Key, Size: c.Size, Modified: modified, Version: firstOf(c.Generation, c.ETag)})
 		}
-		if !res.IsTruncated || res.NextContinuationToken == "" {
+		if !res.IsTruncated {
 			return out, nil
+		}
+		if res.NextContinuationToken == "" {
+			// Part of a listing is not one: a missing lease or intent means something.
+			return nil, errors.New("gcs list: truncated, with no token for the rest")
 		}
 		token = res.NextContinuationToken
 	}

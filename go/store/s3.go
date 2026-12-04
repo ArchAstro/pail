@@ -211,6 +211,9 @@ func (b *S3) List(ctx context.Context, prefix string) ([]ObjInfo, error) {
 			out = append(out, ObjInfo{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size),
 				Modified: aws.ToTime(o.LastModified), Version: aws.ToString(o.ETag)})
 		}
+		if aws.ToBool(page.IsTruncated) && aws.ToString(page.NextContinuationToken) == "" {
+			return nil, errors.New("s3 list: truncated, with no token for the rest")
+		}
 	}
 	return out, nil
 }
