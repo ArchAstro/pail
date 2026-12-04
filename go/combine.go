@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ArchAstro/pail/go/internal/serde"
 	"github.com/ArchAstro/pail/go/store"
 )
 
@@ -112,40 +112,31 @@ func (in *intent) encode() ([]byte, error) {
 // decodeIntent reads the intent stored under id.
 func decodeIntent(id string, data []byte) (*intent, error) {
 	var w struct {
-		ID        string          `json:"id"`
-		Base      *Hash           `json:"base"`
-		Puts      string          `json:"puts"`
-		Deletes   []string        `json:"deletes"`
-		RelocFrom string          `json:"reloc_from"`
-		RelocTo   string          `json:"reloc_to"`
-		Fields    json.RawMessage `json:"fields"`
-	}
-	var f struct {
-		Author        string            `json:"author"`
-		AuthorDate    string            `json:"author_date"`
-		Committer     string            `json:"committer"`
-		CommitterDate string            `json:"committer_date"`
-		Message       string            `json:"message"`
-		Meta          map[string]string `json:"meta"`
+		ID        string   `json:"id"`
+		Base      *Hash    `json:"base"`
+		Puts      string   `json:"puts"`
+		Deletes   []string `json:"deletes"`
+		RelocFrom string   `json:"reloc_from,omitempty"`
+		RelocTo   string   `json:"reloc_to,omitempty"`
+		Fields    struct {
+			Author        string            `json:"author"`
+			AuthorDate    string            `json:"author_date"`
+			Committer     string            `json:"committer"`
+			CommitterDate string            `json:"committer_date"`
+			Message       string            `json:"message"`
+			Meta          map[string]string `json:"meta"`
+		} `json:"fields"`
 	}
 	bad := func(err error) (*intent, error) {
 		return nil, fmt.Errorf("%w: intent %s: %w", ErrCorrupt, id, err)
 	}
-	if err := json.Unmarshal(data, &w); err != nil {
-		return bad(err)
-	}
-	if err := requireFields(data, "id", "puts", "deletes", "fields"); err != nil {
+	if err := serde.Unmarshal(data, &w); err != nil {
 		return bad(err)
 	}
 	if w.ID != id {
 		return bad(fmt.Errorf("it names itself %q", w.ID))
 	}
-	if err := json.Unmarshal(w.Fields, &f); err != nil {
-		return bad(err)
-	}
-	if err := requireFields(w.Fields, "author", "author_date", "committer", "committer_date", "message", "meta"); err != nil {
-		return bad(err)
-	}
+	f := w.Fields
 	in := &intent{id: id, delta: map[string]*Entry{}, fields: Commit{
 		Author: f.Author, AuthorDate: f.AuthorDate, Committer: f.Committer, CommitterDate: f.CommitterDate,
 		Message: f.Message, Meta: f.Meta,

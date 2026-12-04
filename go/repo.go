@@ -2,7 +2,6 @@ package pail
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -10,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ArchAstro/pail/go/internal/serde"
 	"github.com/ArchAstro/pail/go/store"
 )
 
@@ -170,7 +170,7 @@ func (r *Repo) DefaultBranch(ctx context.Context) (string, error) {
 	var head struct {
 		Branch string `json:"branch"`
 	}
-	if err := json.Unmarshal(data, &head); err != nil {
+	if err := serde.Unmarshal(data, &head); err != nil {
 		return "", fmt.Errorf("%w: HEAD: %w", ErrCorrupt, err)
 	}
 	return head.Branch, nil

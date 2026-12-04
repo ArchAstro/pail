@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/ArchAstro/pail/go/store"
@@ -178,5 +179,43 @@ func TestRefsAndCommitsNeedTheirFields(t *testing.T) {
 	back, err := DecodeCommit(id, data)
 	if err != nil || back.Changes != nil {
 		t.Fatalf("null changes: %v %s", err, back.Changes)
+	}
+}
+
+// A document means to Go what it means to the Rust pail: the ref that Rust reads as one commit
+// must not name another here, and what serde refuses is refused, not repaired or defaulted.
+func TestDocumentsAreReadAsSerdeReadsThem(t *testing.T) {
+	a, b := HashOf([]byte("a")), HashOf([]byte("b"))
+	ref, err := DecodeRef(fmt.Appendf(nil, `{"commit":"%s","Commit":"%s"}`, a, b))
+	if err != nil || ref.Commit != a {
+		t.Errorf("ref with a commit and a Commit: %+v %v", ref, err)
+	}
+	for _, doc := range []string{
+		fmt.Sprintf(`{"commit":"%s","commit":"%s"}`, a, b),
+		fmt.Sprintf(`{"commit":"%s","epoch":null}`, a),
+		fmt.Sprintf(`{"commit":"%s","recent":[{"commit":"%s"}]}`, a, b),
+	} {
+		if _, err := DecodeRef([]byte(doc)); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("ref %s: %v", doc, err)
+		}
+	}
+	good := fmt.Sprintf(`{"parent":null,"root":"%s","generation":0,"files":0,"bytes":0,"author":"a","author_date":"0 +0000","committer":"a","committer_date":"0 +0000","message":"m","meta":{"k":"v"}}`, a)
+	for old, bad := range map[string]string{
+		`"files":0,`: ``, `"author_date":"0 +0000",`: ``, `"bytes":0`: `"bytes":null`,
+		`"m"`: "\"\xff\"", `"v"`: `null`, `"a","author_date"`: `"\ud800","author_date"`,
+	} {
+		doc := []byte(strings.Replace(good, old, bad, 1))
+		if _, err := DecodeCommit(HashOf(doc), doc); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("commit with %q for %q: %v", bad, old, err)
+		}
+	}
+	if _, err := DecodeCommit(HashOf([]byte(good)), []byte(good)); err != nil {
+		t.Error(err)
+	}
+	state := `{"k":"f","s":1,"h":"` + a.Hex() + `","l":%s}`
+	for _, loc := range []string{`{}`, `{"i":"00","c":[]}`, `{"p":["` + b.Hex() + `",0,1,2]}`, `{"c":[["` + b.Hex() + `"]]}`, `{"I":"00"}`, `{"i":null}`} {
+		if _, err := ParseChanges(fmt.Appendf(nil, `{"p":{"new":`+state+`}}`, loc)); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("location %s: %v", loc, err)
+		}
 	}
 }
