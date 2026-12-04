@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"slices"
 	"strconv"
@@ -164,6 +165,9 @@ func (w *commitWriter) run(ctx context.Context, edits map[string]FileEdit) (Hash
 	var uploads []upload
 	var reused []Entry
 	w.delta, uploads, reused = prepareFiles(edits, reusable(base))
+	if path, dir := clash(w.delta, base); dir != "" {
+		return Hash{}, fmt.Errorf("%s would be a directory with %s in it, and a file", dir, path)
+	}
 
 	for attempt := 1; ; attempt++ {
 		ref, version, ok, err := r.ReadRef(ctx, w.branch)
@@ -315,15 +319,30 @@ func (r *Repo) headOf(ctx context.Context, ref *RefValue) (Hash, Hash, uint64, e
 }
 
 // checkDisjoint fails with a *ConflictError if delta touches a path that changed between
-// the trees baseRoot and headRoot.
+// the trees baseRoot and headRoot, or one of them has a file where the other has a directory.
 func (r *Repo) checkDisjoint(ctx context.Context, branch string, head, baseRoot, headRoot Hash, delta map[string]*Entry) error {
 	theirs, err := r.Diff(ctx, baseRoot, headRoot)
 	if err != nil {
 		return err
 	}
+	dirs := map[string]bool{}
+	for path, e := range delta {
+		if e != nil {
+			for dir := range parents(path) {
+				dirs[dir] = true
+			}
+		}
+	}
 	var overlap []string
 	for _, c := range theirs {
-		if _, ok := delta[c.Path]; ok {
+		_, hit := delta[c.Path]
+		if c.New != nil {
+			hit = hit || dirs[c.Path]
+			for dir := range parents(c.Path) {
+				hit = hit || delta[dir] != nil
+			}
+		}
+		if hit {
 			overlap = append(overlap, c.Path)
 		}
 	}
@@ -331,6 +350,41 @@ func (r *Repo) checkDisjoint(ctx context.Context, branch string, head, baseRoot,
 		return &ConflictError{Branch: branch, Head: head, Paths: overlap}
 	}
 	return nil
+}
+
+// parents is every directory above path.
+func parents(path string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for i := range len(path) {
+			if path[i] == '/' && !yield(path[:i]) {
+				return
+			}
+		}
+	}
+}
+
+// clash is a file that delta, applied to entries, puts beside a file of the name of one of
+// its directories, and that directory. No working copy can have both. Both are "" if delta
+// makes no such file.
+func clash(delta map[string]*Entry, entries []Entry) (path, dir string) {
+	for path, e := range delta {
+		if e == nil {
+			continue
+		}
+		for dir := range parents(path) {
+			e, edited := delta[dir]
+			if e != nil || !edited && find(entries, dir) != nil {
+				return path, dir
+			}
+		}
+		i, _ := search(entries, path+"/")
+		for ; i < len(entries) && strings.HasPrefix(entries[i].Path, path+"/"); i++ {
+			if _, edited := delta[entries[i].Path]; !edited {
+				return entries[i].Path, path
+			}
+		}
+	}
+	return "", ""
 }
 
 // tree is a head that commits are built on, in memory: a combining round builds several on
@@ -432,11 +486,16 @@ func (t *tree) commit(fields Commit, delta map[string]*Entry) (*newCommit, error
 
 // find is the entry at path in entries, sorted by path, or nil.
 func find(entries []Entry, path string) *Entry {
-	i, ok := slices.BinarySearchFunc(entries, path, func(e Entry, p string) int { return strings.Compare(e.Path, p) })
+	i, ok := search(entries, path)
 	if !ok {
 		return nil
 	}
 	return &entries[i]
+}
+
+// search is where path is in entries, sorted by path, or would be.
+func search(entries []Entry, path string) (int, bool) {
+	return slices.BinarySearchFunc(entries, path, func(e Entry, p string) int { return strings.Compare(e.Path, p) })
 }
 
 // withDelta is entries, sorted by path, with delta applied (nil entry: delete).
