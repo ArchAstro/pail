@@ -108,9 +108,6 @@ func (r *Repo) CommitChanges(ctx context.Context, branch string, expected Hash, 
 		return Hash{}, err
 	}
 	for path, e := range edits {
-		if err := validatePath(path); err != nil {
-			return Hash{}, err
-		}
 		if !e.Delete && e.Kind > Symlink {
 			return Hash{}, fmt.Errorf("%s: bad kind %d", path, e.Kind)
 		}
@@ -179,6 +176,9 @@ func (w *commitWriter) run(ctx context.Context, edits map[string]FileEdit) (Hash
 	var uploads []upload
 	var reused []Entry
 	w.delta, uploads, reused = prepareFiles(edits, reusable(base))
+	if path, bad := badPut(w.delta, base); bad {
+		return Hash{}, fmt.Errorf("invalid path %q: no checkout writes it", path)
+	}
 	if path, dir := clash(w.delta, base); dir != "" {
 		return Hash{}, fmt.Errorf("%s would be a directory with %s in it, and a file", dir, path)
 	}
@@ -724,15 +724,35 @@ func prepareFiles(edits map[string]FileEdit, reuse map[Hash]Loc) (out map[string
 	return out, append(uploads, chunks...), reused
 }
 
-// validatePath checks a file path as pail does (src/draft.rs validate_path).
-func validatePath(path string) error {
-	if path == "" {
-		return fmt.Errorf("invalid path %q", path)
-	}
-	for _, seg := range strings.Split(path, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("invalid path %q", path)
+// badPath reports whether no checkout writes path (src/repo.rs bad_path): it is not a plain
+// relative one, or is under a .pail or a .git, whose config and hooks name programs to run.
+// Case is ignored, as some file systems do.
+func badPath(path string) bool {
+	for seg := range strings.SplitSeq(path, "/") {
+		switch asciiLower(seg) {
+		case "", ".", "..", ".pail", ".git":
+			return true
 		}
 	}
-	return nil
+	return strings.Contains(path, "\x00")
+}
+
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		return r
+	}, s)
+}
+
+// badPut is a path that delta adds to entries and may not, if there is one. One that is there already, from
+// before paths were checked, can be changed and deleted.
+func badPut(delta map[string]*Entry, entries []Entry) (path string, bad bool) {
+	for path, e := range delta {
+		if e != nil && badPath(path) && find(entries, path) == nil {
+			return path, true
+		}
+	}
+	return "", false
 }

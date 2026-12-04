@@ -10,6 +10,7 @@ require (
 	github.com/aws/smithy-go v1.28.12
 	github.com/klauspost/compress v1.20.5
 	golang.org/x/oauth2 v0.38.0
+	golang.org/x/sys v0.50.0
 	lukechampine.com/blake3 v1.5.3
 )
 

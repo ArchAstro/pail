@@ -424,6 +424,9 @@ func (c *combiner) round(ctx context.Context, head *RefValue, version store.Vers
 		if !ok || !disjoint(in.delta, base, t.entries) {
 			continue
 		}
+		if _, bad := badPut(in.delta, base); bad && in != c.mine {
+			continue // from a client that does not check its paths
+		}
 		fields := in.fields
 		fields.Meta = map[string]string{"pail.intent": in.id}
 		for k, v := range in.fields.Meta {
