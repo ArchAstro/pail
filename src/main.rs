@@ -1653,6 +1653,18 @@ async fn run(cli: Cli) -> Result<()> {
                 out.commit.short(),
                 message.lines().next().unwrap_or("")
             );
+            if let Some(why) = &wt.stayed {
+                eprintln!(
+                    "warning: the commit is published, but this working copy stays at {}: {why}",
+                    wt.head
+                        .base
+                        .map(|h| h.short())
+                        .unwrap_or_else(|| "(empty)".into())
+                );
+                eprintln!(
+                    "hint: move those edits away (`pail restore` the files), `pail sync`, then apply them again"
+                );
+            }
         }
         Cmd::Sync => {
             let mut wt = Worktree::open(&cwd()?)?;

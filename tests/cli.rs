@@ -3027,3 +3027,59 @@ fn an_interrupted_sync_is_finished_by_the_next() {
     pail(&b, &["sync"]);
     assert!(pail(&b, &["status"]).contains("clean"));
 }
+
+/// A commit replayed onto others' work brings their files in, but not over local edits.
+#[test]
+fn a_replayed_commit_keeps_unstaged_edits() {
+    let (_tmp, t) = temp();
+    let (store, a, b) = pair(&t);
+    write(&a.join("shared"), "v1");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "v1"]);
+    pail(&b, &["sync"]);
+    write(&a.join("shared"), "v2");
+    write(&a.join("new"), "theirs");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "v2"]);
+
+    write(&b.join("shared"), "my edit");
+    write(&b.join("new"), "my file");
+    write(&b.join("mine"), "committed");
+    pail(&b, &["add", "mine"]);
+    let out = pail(&b, &["commit", "-m", "mine"]);
+    assert!(out.contains("published") && out.contains("shared"), "{out}");
+    assert_eq!(read(&b.join("shared")), "my edit");
+    assert_eq!(read(&b.join("new")), "my file");
+    assert_eq!(pail(&t, &["--store", &store, "cat", "mine"]), "committed");
+    // The edit is still one of v1: committing it must not undo v2 behind its author's back.
+    let o = cmd(&b, &["commit", "-a", "-m", "stale"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(4));
+    assert_eq!(pail(&t, &["--store", &store, "cat", "shared"]), "v2");
+    // The way out the hint names.
+    std::fs::remove_file(b.join("new")).unwrap();
+    pail(&b, &["unstage"]);
+    pail(&b, &["restore", "shared"]);
+    pail(&b, &["sync"]);
+    assert!(pail(&b, &["status"]).contains("clean"));
+    assert_eq!(read(&b.join("shared")), "v2");
+}
+
+/// The commit was published, then pail died before it noted so: `sync` sorts it out.
+#[test]
+fn a_commit_that_died_after_publishing_is_picked_up_by_sync() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    write(&a.join("f"), "1");
+    pail(&a, &["add", "-A"]);
+    let keep = t.join("state");
+    std::fs::create_dir(&keep).unwrap();
+    for f in ["HEAD.json", "stage.json"] {
+        std::fs::copy(a.join(".pail").join(f), keep.join(f)).unwrap();
+    }
+    pail(&a, &["commit", "-m", "1"]);
+    for f in ["HEAD.json", "stage.json"] {
+        std::fs::copy(keep.join(f), a.join(".pail").join(f)).unwrap();
+    }
+    pail(&a, &["sync"]);
+    assert!(pail(&a, &["status"]).contains("clean"));
+}
