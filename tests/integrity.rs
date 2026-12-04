@@ -796,6 +796,58 @@ async fn the_proxy_does_not_store_part_of_an_upload() {
 
 // ---------- local copies ----------
 
+/// A damaged local copy (a full disk, a crash) is read again from the store and replaced.
+#[tokio::test]
+async fn damaged_local_copies_are_fetched_again() {
+    let (d, url) = bucket();
+    let local = d.path().join("local");
+    let open = || Repo::with_local(Store::open(&url).unwrap(), &local);
+    let repo = open();
+    let c = commit(&repo, "main", None, &[("a", &big("a"))]).await;
+    let root = repo.commit_obj(&c).await.unwrap().root;
+    let entries = repo.entries(root).await.unwrap();
+    repo.read_files(&entries).await.unwrap();
+    let cached = |kind: &str, h: &Hash| local.join(kind).join(&h.hex()[..2]).join(h.hex());
+    let copies = [
+        cached("objects/commits", &c),
+        cached("objects/pages", &root),
+        cached("blobs", &entries[0].hash),
+    ];
+    for damage in [&b""[..], b"{}"] {
+        for p in &copies {
+            assert!(p.exists(), "{}", p.display());
+            std::fs::remove_file(p).unwrap();
+            std::fs::write(p, damage).unwrap();
+        }
+        let repo = open();
+        let got = repo.commit_obj(&c).await.expect("the commit").root;
+        let entries = repo.entries(got).await.expect("the page");
+        let data = repo.read_files(&entries).await.expect("the file");
+        assert_eq!(data[0], big("a").as_bytes());
+        for p in &copies {
+            assert_ne!(std::fs::read(p).unwrap(), damage, "{}", p.display());
+        }
+    }
+}
+
+/// Bytes from the store that are not the object named are not kept as its local copy.
+#[tokio::test]
+async fn bad_bytes_from_the_store_are_not_cached() {
+    let (d, url) = bucket();
+    let c = commit(&client(&url), "main", None, &[("a", "a")]).await;
+    let object = d.path().join("bucket/commits").join(c.hex());
+    let good = std::fs::read(&object).unwrap();
+    std::fs::write(&object, &good[..good.len() / 2]).unwrap();
+    let local = d.path().join("local");
+    let open = || Repo::with_local(Store::open(&url).unwrap(), &local);
+    assert!(open().commit_obj(&c).await.is_err());
+    std::fs::write(&object, &good).unwrap();
+    open()
+        .commit_obj(&c)
+        .await
+        .expect("the store is whole again");
+}
+
 // ---------- trees ----------
 
 // ---------- what a ref may point at ----------

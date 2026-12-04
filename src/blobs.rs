@@ -102,7 +102,11 @@ mod imp {
             return Ok(true);
         }
         let s = std::fs::File::open(src)?;
-        let d = std::fs::File::create(dst)?;
+        // `dst` must not exist: never empty what is there.
+        let d = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(dst)?;
         if unsafe { libc::ioctl(d.as_raw_fd(), libc::FICLONE, s.as_raw_fd()) } == 0 {
             std::fs::set_permissions(dst, md.permissions())?;
             let _ = d.set_modified(md.modified()?);
