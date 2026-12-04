@@ -562,6 +562,35 @@ func TestRecentIsBounded(t *testing.T) {
 	}
 }
 
+// More intents wait than a ref remembers. A batch of them all pushed its oldest, the
+// combiner's own, out of recent, and the combiner reported its landed change as a conflict.
+func TestABatchFitsInRecent(t *testing.T) {
+	b := newTestBucket(t)
+	base := mustCommit(t, b.repo(nil), "main", Hash{}, nil)
+	rivals, waiting := 0, false
+	lose := losing(2, b.rival(t, &rivals))
+	r := b.repo(func(q request) error {
+		if q.done && q.is("put", "intents/") && !waiting {
+			waiting = true
+			for i := range recentMax + 1 {
+				delta, _, _ := prepareFiles(edit(fmt.Sprintf("other%d", i), "x"), nil)
+				b.putIntent(t, "main", &intent{id: fmt.Sprintf("%020d-%08x", b.clock.Now().UnixNano()+1, i), base: base, delta: delta})
+			}
+		}
+		return lose(q)
+	})
+
+	id := mustCommit(t, r, "main", base, edit("mine", "mine"))
+
+	if got := files(t, r, id); got["mine"] != "mine" {
+		t.Fatalf("files %v", keys(got))
+	}
+	ref := recent(t, r)
+	if _, landed := history(t, r); len(landed) != len(ref) || len(ref) != batchMax {
+		t.Fatalf("%d intents landed, the ref remembers %d, want %d", len(landed), len(ref), batchMax)
+	}
+}
+
 // Where writes to one object are rate-limited, a writer that lost once combines, and no
 // sooner than the interval after it saw the ref move.
 func TestRateLimitedSwaps(t *testing.T) {

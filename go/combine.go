@@ -28,8 +28,11 @@ const (
 	// combinerTakeover is how long the ref may stand still before the writers waiting for
 	// the oldest intent's combine themselves.
 	combinerTakeover = 1500 * time.Millisecond
-	// recentMax is how many landed intents a ref remembers.
+	// recentMax is how many landed intents a ref remembers, and batchMax how many a round
+	// lands. A writer finds its landed intent in recent or takes it for a conflict, so a batch
+	// must fit there, and stay there for a round after its own.
 	recentMax = 512
+	batchMax  = recentMax / 2
 	// intentMaxAge is how old an intent may be: its writer gave up long before.
 	intentMaxAge = 600 * time.Second
 )
@@ -407,6 +410,9 @@ func (c *combiner) round(ctx context.Context, head *RefValue, version store.Vers
 	var commits []*newCommit
 	var batch []Landed
 	for _, in := range intents {
+		if len(batch) == batchMax {
+			break // the rest land in the next round
+		}
 		if in == nil {
 			continue
 		}
