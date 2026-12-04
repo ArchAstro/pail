@@ -621,6 +621,78 @@ fn refusing_once(mem: &Arc<InMemory>) -> (Store, Arc<AtomicBool>) {
     (store, armed)
 }
 
+/// The cloud SDK retries a conditional write that got a 5xx. If the first try was done, the
+/// second finds the condition false: the swap that landed is reported lost. The commit is on
+/// the branch, so its writer is told so, not that it conflicts (with itself).
+#[tokio::test]
+async fn a_swap_reported_lost_after_it_landed_is_published() {
+    for direct in [true, false] {
+        let mem = Arc::new(InMemory::new());
+        let (store, armed) = refusing_once(&mem);
+        let repo = Repo::with_store(store.clone(), None);
+        let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+        let d = put(&repo, &[("a", "b")]).await;
+        armed.store(true, Ordering::SeqCst);
+        let out = repo
+            .commit_opts(
+                req("main", Some(c0), d, "b"),
+                CommitOptions {
+                    exact_base: direct,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("it is on the branch");
+        let head = repo.read_ref("main").await.unwrap().unwrap().0;
+        assert_eq!(out.commit, head);
+        assert_eq!(repo.commit_obj(&head).await.unwrap().parent, Some(c0));
+    }
+}
+
+/// The same for the commit that creates the branch.
+#[tokio::test]
+async fn a_create_reported_lost_after_it_landed_is_published() {
+    let mem = Arc::new(InMemory::new());
+    let (store, armed) = refusing_once(&mem);
+    let repo = Repo::with_store(store, None);
+    armed.store(true, Ordering::SeqCst);
+    let d = put(&repo, &[("a", "a")]).await;
+    let out = repo.commit(req("main", None, d, "a")).await.unwrap();
+    assert_eq!(out.commit, repo.read_ref("main").await.unwrap().unwrap().0);
+}
+
+/// The same for a rewrite. One that moved the branch forward was carried onto itself: its own
+/// commits landed twice.
+#[tokio::test]
+async fn a_rewrite_reported_lost_after_it_landed_is_done() {
+    for forward in [false, true] {
+        let mem = Arc::new(InMemory::new());
+        let (store, armed) = refusing_once(&mem);
+        let repo = Repo::with_store(store, None);
+        let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+        let c1 = commit(&repo, "main", Some(c0), &[("b", "b")]).await;
+        let to = if forward {
+            let d = put(&repo, &[("c", "c")]).await;
+            repo.write_commit(Some(c1), &d, &fields("c"))
+                .await
+                .unwrap()
+                .commit
+        } else {
+            c0
+        };
+        armed.store(true, Ordering::SeqCst);
+        repo.force_ref("main", to, "T <t@example.com>")
+            .await
+            .unwrap_or_else(|e| panic!("forward {forward}: {e:#}"));
+        let (now, _) = repo.read_ref_value("main").await.unwrap().unwrap();
+        assert_eq!(
+            (now.commit, now.lineage.epoch),
+            (to, 1),
+            "forward {forward}"
+        );
+    }
+}
+
 /// S3 answers 409 to a create that met another in flight, and says to try again: the object
 /// may not be there. Taking it for "already stored" let a commit name a missing object.
 #[tokio::test(flavor = "multi_thread")]

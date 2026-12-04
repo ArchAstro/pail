@@ -566,12 +566,22 @@ impl Repo {
         let started = std::time::Instant::now();
         let mut checked = false;
         let mut attempts = 0;
+        // Swaps reported lost: their record, the lineage they were made at, and their outcome.
+        let mut tried: Vec<(String, Lineage, RewriteOutcome)> = vec![];
         loop {
             attempts += 1;
             let (cur, version) = self
                 .read_ref_value(&req.branch)
                 .await?
                 .with_context(|| format!("no branch {}", req.branch))?;
+            // One may have landed all the same ([`Cas::Conflict`]): the branch is then past it.
+            for (id, from, done) in &tried {
+                if cur.lineage != *from
+                    && self.in_chain(&req.branch, id, from, &cur.lineage).await?
+                {
+                    return Ok(done.clone());
+                }
+            }
             let mut tip = req.new;
             let mut map = req.map.clone();
             let mut carried = vec![];
@@ -678,6 +688,7 @@ impl Repo {
                     None => return Err(e),
                 },
             }
+            tried.push((id, cur.lineage.clone(), outcome(lineage)));
             if started.elapsed() >= COMMIT_DEADLINE {
                 bail!(
                     "gave up rewriting after {attempts} attempts: {} is too contended",
@@ -2127,6 +2138,8 @@ impl Repo {
             .collect();
         let mut uploads = Some(uploads);
         let mut checked: Option<Hash> = None;
+        // Swaps that did not win, and the lineage they were made at (see `landed_of`).
+        let mut tried: Vec<(Hash, Lineage)> = vec![];
         let base_root = self.root_of(req.base).await?;
         let started = std::time::Instant::now();
         let mut pages_written = 0;
@@ -2177,15 +2190,36 @@ impl Repo {
             }
             let parent = head.as_ref().map(|(r, _)| r.commit);
             if parent != req.base {
-                if exact_base {
-                    return Err(HeadMovedError {
+                // Someone else committed since our base. Replay only if paths are disjoint.
+                let replays = if exact_base {
+                    Err(HeadMovedError {
                         branch: req.branch.clone(),
                     }
-                    .into());
+                    .into())
+                } else {
+                    self.check_disjoint(&req.branch, base_root, parent, &req.delta)
+                        .await
+                };
+                if let Err(e) = replays {
+                    // Or it is our own commit that is in the way.
+                    if let Some((now, v)) = head
+                        && let Some(ch) = self.landed_of(&req.branch, &tried, &now).await?
+                    {
+                        return self
+                            .landed_outcome(
+                                ch,
+                                now.commit,
+                                v,
+                                now.recent,
+                                now.lineage,
+                                attempt,
+                                pages_written,
+                                checked,
+                            )
+                            .await;
+                    }
+                    return Err(e);
                 }
-                // Someone else committed since our base. Replay only if paths are disjoint.
-                self.check_disjoint(&req.branch, base_root, parent, &req.delta)
-                    .await?;
                 self.check_reused(std::mem::take(&mut reused)).await?;
             } else if !remembered {
                 reused.clear();
@@ -2311,9 +2345,27 @@ impl Repo {
                     }
                 }
             }
+            tried.push((ch, lineage));
         }
         if exact_base {
-            // Every direct attempt lost its swap: the head moved off the base.
+            // Every direct attempt lost its swap: the head moved off the base, by another's
+            // commit or after all by ours.
+            if let Some((now, v)) = self.read_ref_value(&req.branch).await?
+                && let Some(ch) = self.landed_of(&req.branch, &tried, &now).await?
+            {
+                return self
+                    .landed_outcome(
+                        ch,
+                        now.commit,
+                        v,
+                        now.recent,
+                        now.lineage,
+                        direct_attempts,
+                        pages_written,
+                        checked,
+                    )
+                    .await;
+            }
             return Err(HeadMovedError {
                 branch: req.branch.clone(),
             }
@@ -2328,8 +2380,27 @@ impl Repo {
             started,
             pages_written,
             checked,
+            &tried,
         )
         .await
+    }
+
+    /// The swap of `tried` (a commit, and the lineage it was made at) that landed on `branch`
+    /// though it was reported lost ([`Cas::Conflict`]), if one did. Asked only when the change
+    /// no longer applies to the head, as one that has landed does not: a writer that did lose
+    /// walks no history for it.
+    async fn landed_of(
+        &self,
+        branch: &str,
+        tried: &[(Hash, Lineage)],
+        now: &RefValue,
+    ) -> Result<Option<Hash>> {
+        for (ch, from) in tried {
+            if self.landed_since(branch, *ch, from, now).await? {
+                return Ok(Some(*ch));
+            }
+        }
+        Ok(None)
     }
 
     /// Fail with [`ReusedGoneError`] unless all of `keys` are stored.
@@ -2417,6 +2488,7 @@ impl Repo {
         started: std::time::Instant,
         pages_written: usize,
         checked: Option<Hash>,
+        tried: &[(Hash, Lineage)],
     ) -> Result<CommitOutcome> {
         let id = intent_id();
         let key = intent_key(&req.branch, &id);
@@ -2425,8 +2497,16 @@ impl Repo {
             self.store
                 .put(&key, Bytes::from(serde_json::to_vec(&mine)?))
                 .await?;
-            self.await_landing(req, &mine, base_root, started, pages_written, checked)
-                .await
+            self.await_landing(
+                req,
+                &mine,
+                base_root,
+                started,
+                pages_written,
+                checked,
+                tried,
+            )
+            .await
         }
         .await;
         if landed.is_err() {
@@ -2440,6 +2520,7 @@ impl Repo {
 
     /// Poll the branch, combining when it is this writer's turn, until the intent `mine` has
     /// landed or cannot.
+    #[allow(clippy::too_many_arguments)]
     async fn await_landing(
         &self,
         req: &CommitRequest,
@@ -2448,6 +2529,7 @@ impl Repo {
         started: std::time::Instant,
         pages_written: usize,
         checked: Option<Hash>,
+        tried: &[(Hash, Lineage)],
     ) -> Result<CommitOutcome> {
         let id = &mine.id;
         let mut attempts = DIRECT_ATTEMPTS;
@@ -2479,9 +2561,29 @@ impl Repo {
                     )
                     .await;
             }
-            // My change must still apply to the head.
-            self.check_disjoint(&req.branch, base_root, Some(head.commit), &req.delta)
-                .await?;
+            // My change must still apply to the head, unless it is there: a direct attempt
+            // landed after all.
+            if let Err(e) = self
+                .check_disjoint(&req.branch, base_root, Some(head.commit), &req.delta)
+                .await
+            {
+                let Some(ch) = self.landed_of(&req.branch, tried, &head).await? else {
+                    return Err(e);
+                };
+                let _ = self.store.delete(&intent_key(&req.branch, id)).await;
+                return self
+                    .landed_outcome(
+                        ch,
+                        head.commit,
+                        version,
+                        head.recent,
+                        head.lineage,
+                        attempts,
+                        pages_written,
+                        checked,
+                    )
+                    .await;
+            }
             if started.elapsed() >= COMMIT_DEADLINE {
                 bail!(
                     "gave up after {attempts} attempts in {:?}: {} did not accept the commit",
