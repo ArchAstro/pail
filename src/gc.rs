@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::hash::Hash;
 use crate::lease::Lease;
@@ -112,18 +112,15 @@ pub async fn mark(repo: &Repo) -> Result<Live> {
         .map(|(_, h)| h)
         .collect();
     for o in repo.store.list_meta("reflog/").await? {
-        let b = repo.store.get(&o.key).await?;
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
-            for k in ["old", "new"] {
-                if let Some(h) = v
-                    .get(k)
-                    .and_then(|x| x.as_str())
-                    .and_then(|s| Hash::from_hex(s).ok())
-                {
-                    roots.push(h);
-                }
-            }
-        }
+        // A record gc cannot read stops it, as a ref or a draft does: skipping one would
+        // delete the history it keeps.
+        let (branch, id) = o
+            .key
+            .strip_prefix("reflog/")
+            .and_then(|k| k.rsplit_once('/'))
+            .with_context(|| format!("{} is not a rewrite record", o.key))?;
+        let r = repo.read_rewrite(branch, id).await?;
+        roots.extend([r.old, r.new]);
     }
 
     let mut commits = HashSet::new();

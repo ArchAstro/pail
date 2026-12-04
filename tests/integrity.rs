@@ -364,6 +364,34 @@ async fn leftover_temporary_files_are_not_branches() {
 
 // ---------- gc's reads ----------
 
+/// A rewrite record keeps what it names. One that gc cannot read stops it: skipping it
+/// deleted the old history that `rebase --undo` goes back to.
+#[tokio::test]
+async fn gc_stops_at_a_rewrite_record_it_cannot_read() {
+    let (d, url) = bucket();
+    let repo = client(&url);
+    let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+    let c1 = commit(&repo, "main", Some(c0), &[("b", &big("b"))]).await;
+    repo.force_ref("main", c0, "T <t@example.com>")
+        .await
+        .unwrap();
+    let key = repo.store.list("reflog/").await.unwrap().remove(0).0;
+    let file = d.path().join("bucket").join(&key);
+    let good = std::fs::read(&file).unwrap();
+    let mut newer: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    newer.as_object_mut().unwrap().remove("old");
+    for bad in [&good[..good.len() / 2], newer.to_string().as_bytes()] {
+        std::fs::write(&file, bad).unwrap();
+        let err = collect(&client(&url)).await.expect_err("gc went on");
+        let record = key.strip_prefix("reflog/").unwrap();
+        assert!(format!("{err:#}").contains(record), "{err:#}");
+        assert!(client(&url).commit_obj(&c1).await.is_ok());
+    }
+    std::fs::write(&file, &good).unwrap();
+    collect(&client(&url)).await.unwrap();
+    assert!(client(&url).commit_obj(&c1).await.is_ok());
+}
+
 // ---------- leases and clocks ----------
 
 /// A clock whose wall time is off, and whose monotonic time a test can move.
