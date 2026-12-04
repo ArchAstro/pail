@@ -8,6 +8,7 @@
 //! .pail/pending/<hash>  staged file contents, snapshotted at `add` time
 //! .pail/statcache.bin   path → (mtime, size, inode, hash) — a cache, safe to delete
 //! .pail/repo            linked working copies: path of the shared repository
+//! .pail/lock            held (flock) by the command that is changing any of this or the files
 //! .pail/ORIG_HEAD       the base before the last switch, sync or replayed commit
 //! .pail/COMMIT_EDITMSG  the message of the last commit, as handed to commit-msg
 //! ```
@@ -204,11 +205,22 @@ fn read_json<T: for<'a> Deserialize<'a>>(p: &Path) -> Result<T> {
 }
 
 fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
-    std::fs::rename(&tmp, p)?;
-    Ok(())
+    replace(p, &serde_json::to_vec_pretty(v)?)
 }
+
+/// Replace a file in one step. The name written first is this process's own: two `status`es
+/// save the stat cache at once.
+fn replace(p: &Path, data: &[u8]) -> Result<()> {
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    let done = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, p));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.with_context(|| format!("writing {}", p.display()))
+}
+
+/// How long a command waits for another one in the same working copy.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The staged snapshot of content `h`, None if it is missing or damaged.
 fn read_pending(pending: &Path, h: &Hash) -> Option<Vec<u8>> {
@@ -800,6 +812,15 @@ fn decode_statcache(b: &[u8]) -> Option<HashMap<String, StatEntry>> {
     Some(out)
 }
 
+fn read_stage(root: &Path) -> Result<BTreeMap<String, Staged>> {
+    let p = dot(root).join("stage.json");
+    if p.exists() {
+        read_json(&p)
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
 pub fn find_root(start: &Path) -> Result<PathBuf> {
     let mut p = start.to_path_buf();
     loop {
@@ -817,12 +838,7 @@ impl Worktree {
         let root = find_root(start)?;
         let local = LocalRepo::for_worktree(&dot(&root))?;
         let head: Head = read_json(&dot(&root).join("HEAD.json"))?;
-        let stage_path = dot(&root).join("stage.json");
-        let stage = if stage_path.exists() {
-            read_json(&stage_path)?
-        } else {
-            BTreeMap::new()
-        };
+        let stage = read_stage(&root)?;
         Ok(Worktree {
             root,
             repo: local.repo()?,
@@ -892,6 +908,36 @@ impl Worktree {
         Ok(wt)
     }
 
+    /// Take the working copy for this command, waiting a little for another to finish, and
+    /// read its state again: that one may have changed it. Held until the file is dropped,
+    /// which must happen before any hook that may run `pail` itself.
+    fn lock(&mut self) -> Result<std::fs::File> {
+        use fs2::FileExt;
+        let path = dot(&self.root).join("lock");
+        let f = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let started = std::time::Instant::now();
+        while let Err(e) = f.try_lock_exclusive() {
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+            if started.elapsed() > LOCK_WAIT {
+                bail!(
+                    "another pail command is changing {}; try again when it is done",
+                    self.root.display()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.head = read_json(&dot(&self.root).join("HEAD.json"))?;
+        self.stage = read_stage(&self.root)?;
+        Ok(f)
+    }
+
     fn save_head(&self) -> Result<()> {
         write_json(&dot(&self.root).join("HEAD.json"), &self.head)
     }
@@ -926,10 +972,7 @@ impl Worktree {
             b.push(Kind::from(e.kind) as u8);
             b.extend_from_slice(&e.hash.0);
         }
-        let p = self.statcache_path();
-        let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, b)?;
-        std::fs::rename(&tmp, p)?;
+        replace(&self.statcache_path(), &b)?;
         let _ = std::fs::remove_file(dot(&self.root).join("statcache.json")); // the old format
         Ok(())
     }
@@ -1161,6 +1204,7 @@ impl Worktree {
     /// Stage the current disk state of the selected paths (`""` selects everything).
     /// With `tracked_only`, new untracked files are skipped (as `commit -a` does).
     pub async fn add(&mut self, spec: &[String], tracked_only: bool) -> Result<usize> {
+        let _lock = self.lock()?;
         let base = self.base_entries().await?;
         let index = self.index_view(&base);
         let disk = self.scan(index.keys().cloned())?;
@@ -1236,6 +1280,7 @@ impl Worktree {
     }
 
     pub fn unstage(&mut self, spec: &[String]) -> Result<usize> {
+        let _lock = self.lock()?;
         let before = self.stage.len();
         self.stage.retain(|p, _| !Self::matches(spec, p));
         self.save_stage()?;
@@ -1278,12 +1323,7 @@ impl Worktree {
         if !no_verify {
             hooks.run("pre-commit", &[], None)?;
             // The hook may have staged (formatted files) or unstaged paths.
-            let stage_path = dot(&self.root).join("stage.json");
-            self.stage = if stage_path.exists() {
-                read_json(&stage_path)?
-            } else {
-                BTreeMap::new()
-            };
+            self.stage = read_stage(&self.root)?;
             if self.stage.is_empty() {
                 bail!("nothing staged after the pre-commit hook");
             }
@@ -1297,6 +1337,12 @@ impl Worktree {
                     bail!("the commit-msg hook left an empty message");
                 }
             }
+        }
+        // From here to the new base, nobody else stages: what they staged would be taken off
+        // the stage below without being in the commit.
+        let lock = self.lock()?;
+        if self.stage.is_empty() {
+            bail!("nothing staged (use `pail add <path>` or `pail commit -a`)");
         }
         let base = self.base_entries().await?;
         let pending = dot(&self.root).join("pending");
@@ -1428,6 +1474,7 @@ impl Worktree {
         self.stage.clear();
         self.save_stage()?;
         let _ = std::fs::remove_dir_all(&pending);
+        drop(lock);
         if let Some(from) = out.replayed_from {
             hooks.notify(
                 "post-rewrite",
@@ -1576,6 +1623,7 @@ impl Worktree {
 
     /// Switch the working copy to another branch. Requires a clean working copy.
     pub async fn switch(&mut self, branch: &str) -> Result<usize> {
+        let lock = self.lock()?;
         let r = self
             .repo
             .read_ref_value(branch)
@@ -1617,6 +1665,7 @@ impl Worktree {
         self.head = Head::at(branch, Some(r), None);
         self.save_head()?;
         self.set_orig_head(prev)?;
+        drop(lock);
         self.hooks().notify(
             "post-checkout",
             &[&hooks::id(prev), &target.hex(), "1"],
@@ -1662,6 +1711,7 @@ impl Worktree {
     /// rewrite of the branch, the files move from the old base's tree to the new head's the
     /// same way (local changes come along, clashes refuse), and `rewritten` says so.
     pub async fn sync(&mut self) -> Result<usize> {
+        let lock = self.lock()?;
         let r = self
             .repo
             .read_ref_value(&self.head.branch)
@@ -1703,13 +1753,15 @@ impl Worktree {
             self.save_stage()?;
         }
         self.set_orig_head(old)?;
+        drop(lock);
         self.hooks()
             .notify("post-sync", &[&hooks::id(old), &head.hex()], None);
         Ok(changes.len())
     }
 
     /// Discard unstaged changes for the selected paths (restore from the stage or base).
-    pub async fn restore(&self, spec: &[String]) -> Result<usize> {
+    pub async fn restore(&mut self, spec: &[String]) -> Result<usize> {
+        let _lock = self.lock()?;
         let base = self.base_entries().await?;
         let index = self.index_view(&base);
         let disk = self.scan(index.keys().cloned())?;

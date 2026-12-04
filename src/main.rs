@@ -1627,7 +1627,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("unstaged {} path(s)", wt.unstage(&spec)?);
         }
         Cmd::Restore { paths } => {
-            let wt = Worktree::open(&cwd()?)?;
+            let mut wt = Worktree::open(&cwd()?)?;
             if paths.is_empty() {
                 bail!("name the paths to restore (use `.` for everything)");
             }

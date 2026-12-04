@@ -3453,3 +3453,45 @@ fn an_edit_during_a_checkout_is_seen() {
     let st = pail(&t.join("c"), &["status"]);
     assert!(st.contains("M early"), "{st}");
 }
+
+/// Commands at once in one working copy: each does its work, none undoes another's.
+#[test]
+fn commands_at_once_in_one_working_copy() {
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    let n = 12;
+    for i in 0..n {
+        write(&a.join(format!("f{i}")), &format!("{i}"));
+    }
+    let running: Vec<_> = (0..n)
+        .flat_map(|i| {
+            [vec!["add".to_string(), format!("f{i}")], vec!["status".into()]]
+        })
+        .map(|args| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            cmd(&a, &args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for c in running {
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(pail(&a, &["diff", "--staged"]).lines().count(), n);
+
+    // Staged while a commit is under way: in that commit or still staged, not forgotten.
+    let hooks = a.join(".pail/hooks");
+    hook(&hooks, "pre-publish", "touch publishing; sleep 1");
+    let commit = cmd(&a, &["commit", "-m", "slow"]).spawn().unwrap();
+    while !a.join("publishing").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    write(&a.join("later"), "staged meanwhile");
+    pail(&a, &["add", "later"]);
+    assert!(commit.wait_with_output().unwrap().status.success());
+    assert_eq!(pail(&a, &["diff", "--staged"]), "A later\n");
+    assert!(!pail(&t, &["--store", &store, "ls", "-r"]).contains("later"));
+}
