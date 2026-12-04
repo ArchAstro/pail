@@ -3603,3 +3603,22 @@ fn ignore_rules_above_the_working_copy_do_not_apply() {
     pail(&a, &["add", "-A"]);
     assert_eq!(pail(&a, &["diff", "--staged"]), "A f\n");
 }
+
+#[test]
+fn init_leaves_an_existing_repository_alone() {
+    let (_tmp, t) = temp();
+    let (store, _, _) = pair(&t);
+    let err = pail_fails(&t, &["init", &store, "--branch", "trunk"]);
+    assert!(err.contains("main"), "{err}");
+    assert_eq!(pail(&t, &["--store", &store, "branch", "--default"]), "main\n");
+    assert!(!pail(&t, &["--store", &store, "branch"]).contains("trunk"));
+
+    // No identity: nothing is written.
+    let o = cmd(&t, &["init", "other"])
+        .env_remove("PAIL_AUTHOR")
+        .env("PAIL_CONFIG_GLOBAL", t.join("none"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(!t.join("other/HEAD").exists());
+}
