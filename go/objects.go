@@ -3,6 +3,7 @@ package pail
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -228,7 +229,7 @@ func ParseChanges(raw json.RawMessage) (map[string]FileChange, error) {
 		S uint64 `json:"s"`
 		H Hash   `json:"h"`
 		// One of i (inline bytes, hex), p (pack, offset, length) and c (chunks).
-		L *map[string]json.RawMessage `json:"l"`
+		L *json.RawMessage `json:"l"`
 	}
 	var wire map[string]struct {
 		Old *wireState `json:"old"`
@@ -255,10 +256,19 @@ func ParseChanges(raw json.RawMessage) (map[string]FileChange, error) {
 		if w.L == nil {
 			return s, nil
 		}
-		if len(*w.L) != 1 {
-			return nil, fmt.Errorf("%w: a file location of %d kinds", ErrCorrupt, len(*w.L))
+		var loc map[string]json.RawMessage
+		var once struct { // refuses a kind given twice, of which the map keeps the last
+			I *json.RawMessage `json:"i"`
+			P *json.RawMessage `json:"p"`
+			C *json.RawMessage `json:"c"`
 		}
-		for kind, raw := range *w.L {
+		if err := errors.Join(serde.Unmarshal(*w.L, &loc), serde.Unmarshal(*w.L, &once)); err != nil {
+			return nil, fmt.Errorf("%w: file location: %w", ErrCorrupt, err)
+		}
+		if len(loc) != 1 {
+			return nil, fmt.Errorf("%w: a file location of %d kinds", ErrCorrupt, len(loc))
+		}
+		for kind, raw := range loc {
 			var err error
 			switch kind {
 			case "i":
