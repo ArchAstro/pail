@@ -122,12 +122,27 @@ fn kind_of(key: &str) -> Option<LeaseKind> {
     }
 }
 
-/// Live leases other than `mine`: (key, kind).
-async fn others(store: &Store, mine: &str) -> Result<Vec<(String, LeaseKind)>> {
-    let now = store.clock().unix_secs();
-    Ok(store
-        .list_meta(LOCKS)
-        .await?
+/// How far ahead of the store's clock a lister's may run (`SKEW` in `verify/bucket.qnt`): a
+/// holder stops at half its lease's lifetime, long before such a lister stops seeing it.
+const MAX_SKEW: Duration = Duration::from_secs(LEASE_TTL.as_secs() / 6);
+
+/// Live leases other than `mine`, which was written by a put that started at `sent`: (key,
+/// kind).
+///
+/// A lease's age is the wall clock's time less its LastModified, and the margins allow for a
+/// clock [`MAX_SKEW`] ahead of the store's. One further ahead counts as that far: the store's
+/// time is that of `mine`, in the same listing, plus how long ago it was written. So a clock
+/// that is off can make a dead lease look alive, but not a live one dead: with a clock ten
+/// minutes ahead, gc saw no writers and writers saw no gc.
+async fn others(store: &Store, mine: &str, sent: Duration) -> Result<Vec<(String, LeaseKind)>> {
+    let wall = store.clock().unix_secs();
+    let listed = store.list_meta(LOCKS).await?;
+    let since = store.clock().instant().saturating_sub(sent).as_secs() as i64;
+    let now = match listed.iter().find(|o| o.key == mine) {
+        Some(o) => wall.min(o.modified + since + MAX_SKEW.as_secs() as i64),
+        None => wall,
+    };
+    Ok(listed
         .into_iter()
         .filter(|o| o.key != mine && now - o.modified <= LEASE_TTL.as_secs() as i64)
         .filter_map(|o| kind_of(&o.key).map(|k| (o.key, k)))
@@ -203,7 +218,7 @@ impl Lease {
         let started = Instant::now();
         for attempt in 0.. {
             let (key, sent) = Lease::write(store, LeaseKind::Shared).await?;
-            let held_by_gc = others(store, &key)
+            let held_by_gc = others(store, &key, sent)
                 .await?
                 .into_iter()
                 .find(|(_, k)| *k == LeaseKind::Exclusive);
@@ -226,7 +241,7 @@ impl Lease {
         'write: loop {
             let (key, sent) = Lease::write(store, LeaseKind::Exclusive).await?;
             loop {
-                let others = others(store, &key).await?;
+                let others = others(store, &key, sent).await?;
                 let blocked = if let Some((gc, _)) =
                     others.iter().find(|(_, k)| *k == LeaseKind::Exclusive)
                 {

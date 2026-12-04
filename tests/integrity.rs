@@ -509,6 +509,28 @@ impl pail::clock::Clock for TestClock {
     }
 }
 
+/// A client whose clock runs an hour ahead of the store's still sees the leases others hold:
+/// their age is measured against the store's own time. Judged by the local clock, every
+/// lease was long dead, so gc deleted under writers and writers wrote under gc.
+#[tokio::test]
+async fn a_clock_that_is_ahead_does_not_expire_live_leases() {
+    let (_d, url) = bucket();
+    let right = Store::open(&url).unwrap();
+    let ahead = Store::open(&url).unwrap().with_clock(TestClock::new(3600));
+    let writer = Lease::shared(&right, Duration::ZERO).await.unwrap();
+    assert!(
+        Lease::exclusive(&ahead, Duration::ZERO).await.is_err(),
+        "gc ran under a writer"
+    );
+    writer.release().await.unwrap();
+    let gc = Lease::exclusive(&right, Duration::ZERO).await.unwrap();
+    assert!(
+        Lease::shared(&ahead, Duration::ZERO).await.is_err(),
+        "a writer ran under gc"
+    );
+    gc.release().await.unwrap();
+}
+
 // ---------- replies ----------
 
 /// Refuses the first swap of `refs/main` made while armed, though it was done.
