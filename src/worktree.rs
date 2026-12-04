@@ -195,6 +195,13 @@ fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
     Ok(())
 }
 
+/// The staged snapshot of content `h`, None if it is missing or damaged.
+fn read_pending(pending: &Path, h: &Hash) -> Option<Vec<u8>> {
+    std::fs::read(pending.join(h.hex()))
+        .ok()
+        .filter(|data| Hash::of(data) == *h)
+}
+
 /// Content and kind of a path on disk (symlinks yield their target).
 pub fn read_disk(path: &Path) -> Result<Option<(Kind, Vec<u8>)>> {
     let md = match std::fs::symlink_metadata(path) {
@@ -1153,7 +1160,7 @@ impl Worktree {
                     {
                         self.stage.remove(&p);
                     } else {
-                        if index.get(&p) != Some(d) || !pending.join(d.hash.hex()).exists() {
+                        if index.get(&p) != Some(d) || read_pending(&pending, &d.hash).is_none() {
                             // Snapshot the bytes now: later edits are not part of this stage.
                             let (kind, data) =
                                 read_disk(&self.root.join(&p))?.context("file vanished")?;
@@ -1272,8 +1279,11 @@ impl Worktree {
         for (p, s) in &self.stage {
             match s {
                 Staged::Put { kind, hash, .. } => {
-                    let data = std::fs::read(pending.join(hash.hex()))
-                        .with_context(|| format!("staged content for {p} is missing"))?;
+                    let data = read_pending(&pending, hash).with_context(|| {
+                        format!(
+                            "the staged content of {p} is missing or damaged; `pail add` it again"
+                        )
+                    })?;
                     inputs.push(FileInput {
                         path: p.clone(),
                         kind: (*kind).into(),
@@ -1693,7 +1703,11 @@ impl Worktree {
                     &self.root,
                     p,
                     (*kind).into(),
-                    &std::fs::read(pending.join(hash.hex()))?,
+                    &read_pending(&pending, hash).with_context(|| {
+                        format!(
+                            "the staged content of {p} is missing or damaged; `pail unstage` it first"
+                        )
+                    })?,
                 )?,
                 _ => fetch.push(base[p].clone()),
             }
