@@ -97,7 +97,7 @@ pub enum KindTag {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LocRef {
     /// Inline bytes, hex.
-    #[serde(rename = "i")]
+    #[serde(rename = "i", deserialize_with = "hex_digits")]
     Inline(String),
     /// Pack, offset, length.
     #[serde(rename = "p")]
@@ -105,6 +105,15 @@ pub enum LocRef {
     /// Chunk hashes and lengths.
     #[serde(rename = "c")]
     Chunks(Vec<(Hash, u64)>),
+}
+
+/// Hex that decodes: [`FileState::entry`] must not make an empty file of any other.
+fn hex_digits<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(serde::de::Error::custom("inline bytes are not hex"));
+    }
+    Ok(s)
 }
 
 impl FileState {
@@ -139,7 +148,7 @@ impl FileState {
             KindTag::Symlink => Kind::Symlink,
         };
         let loc = match &self.loc {
-            Some(LocRef::Inline(h)) => Loc::Inline(hex::decode(h).unwrap_or_default()),
+            Some(LocRef::Inline(h)) => Loc::Inline(hex::decode(h).expect("checked when read")),
             Some(LocRef::Pack(pack, off, len)) => Loc::Pack {
                 pack: *pack,
                 off: *off,
