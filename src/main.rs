@@ -761,7 +761,40 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// `println!` panics when stdout can't be written. A reader that has seen enough (`| head`)
+/// is no failure; a full disk is an error like any other.
+fn no_panic_on_stdout() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let why = info
+            .payload()
+            .downcast_ref::<String>()
+            .and_then(|m| m.strip_prefix("failed printing to stdout: "));
+        match why {
+            None => default(info),
+            Some(w) if w.contains("Broken pipe") => std::process::exit(0),
+            Some(w) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "error: writing the output: {w}");
+                std::process::exit(1)
+            }
+        }
+    }));
+}
+
+fn print_overview() {
+    if let Err(e) = Cli::command().print_help() {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: writing the output: {e}");
+        std::process::exit(1);
+    }
+    print!("{}", pail::plugin::help_section());
+}
+
 fn main() {
+    no_panic_on_stdout();
     // Shell completion requests (COMPLETE=<shell> pail …) are answered here and exit.
     clap_complete::CompleteEnv::with_factory(Cli::command).complete();
     // `pail <name>` for a name that is not built in runs the plugin `pail-<name>`.
@@ -773,8 +806,7 @@ fn main() {
     if matches!(argv.as_slice(), [] | [_])
         && argv.first().is_none_or(|a| a == "--help" || a == "-h")
     {
-        Cli::command().print_help().expect("help");
-        print!("{}", pail::plugin::help_section());
+        print_overview();
         return;
     }
     if argv.as_slice() == ["--list"] {
@@ -799,8 +831,7 @@ fn main() {
         return;
     }
     let Some(cmd) = cli.cmd else {
-        Cli::command().print_help().expect("help");
-        print!("{}", pail::plugin::help_section());
+        print_overview();
         return;
     };
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -2573,7 +2604,9 @@ async fn run(cli: Cli) -> Result<()> {
                 .read(&path)
                 .await?;
             use std::io::Write;
-            std::io::stdout().write_all(&data)?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(&data)?;
+            out.flush()?;
         }
     }
     Ok(())
