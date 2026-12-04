@@ -28,6 +28,10 @@ var (
 	ErrTooLarge = errors.New("store: object too large")
 	// ErrPermission: the credential may not do this.
 	ErrPermission = errors.New("store: permission denied")
+
+	// errBusy, with ErrPrecondition: S3 refused a conditional write because another request to
+	// the key was under way. It says nothing about whether the object exists.
+	errBusy = errors.New("store: a concurrent request to the object is under way")
 )
 
 // Version is a mutable object's version token: an S3 ETag, a GCS generation (with its ETag),
@@ -238,6 +242,9 @@ func (s *Store) PutNew(ctx context.Context, key string, data []byte) (bool, erro
 		_, e := s.backend.Put(ctx, s.path(key), data, Cond{IfAbsent: true})
 		if e == nil {
 			created = true
+		}
+		if errors.Is(e, errBusy) {
+			return transient(errors.New(e.Error())) // ask again: "exists" is not known
 		}
 		return e
 	})
