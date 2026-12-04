@@ -160,6 +160,10 @@ pub fn valid_name(name: &str) -> bool {
 
 /// The directory an installed provider lives in.
 pub fn install_dir(name: &str) -> Result<PathBuf> {
+    // `auth remove` deletes this directory: the name must not lead elsewhere.
+    if !valid_name(name) {
+        bail!("{name:?} is not a provider name (letters, digits, - and _)");
+    }
     Ok(extensions_dir()
         .context("no extensions directory (set HOME or PAIL_EXTENSIONS_DIR)")?
         .join(format!("{PREFIX}{name}")))
