@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -249,6 +250,34 @@ func TestFileDeletesWaitForSwaps(t *testing.T) {
 	if !t.Failed() {
 		if err := <-deleted; err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+// A file URL names the directory it names to the Rust pail (checked against url 2's path()), or
+// none.
+func TestFileURLs(t *testing.T) {
+	for path, want := range map[string]string{
+		"/a/b.c-d_e~f/":   "/a/b.c-d_e~f",
+		"/my repo":        "/my%20repo",
+		"/my%20repo":      "/my%20repo",
+		"/a^b|c":          "/a^b|c",
+		"/[x]'(y)*!$&+,;": "/[x]'(y)*!$&+,;",
+		"/[`{<>}\"":       "/[%60%7B%3C%3E%7D%22",
+		"/é^":             "/%C3%A9^",
+		"/a/../b/./c":     "/b/c",
+		"/a%2Fb":          "/a%2Fb",
+		"/a\\b":           "",
+		"/a/%2E%2e/b":     "",
+		"/a ":             "",
+	} {
+		u, err := url.Parse("file://" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := fileDir(u)
+		if got != want || (err == nil) != (want != "") {
+			t.Errorf("%q is %q (%v), want %q", path, got, err, want)
 		}
 	}
 }
