@@ -200,11 +200,13 @@ pub fn decode_page(buf: &[u8]) -> Result<Page> {
         k.extend_from_slice(suffix);
         Ok(String::from_utf8(k)?)
     };
+    // An entry takes more than a hash: a count of more than fit is no reason to allocate them.
+    let room = |n: usize| n.min(buf.len() / 32);
     if level == 0 {
         let np = r.varint()? as usize;
         let packs: Vec<Hash> = (0..np).map(|_| r.hash()).collect::<Result<_>>()?;
         let n = r.varint()? as usize;
-        let mut entries = Vec::with_capacity(n);
+        let mut entries = Vec::with_capacity(room(n));
         let mut prev = String::new();
         for _ in 0..n {
             let path = read_key(&mut r, &prev)?;
@@ -218,11 +220,11 @@ pub fn decode_page(buf: &[u8]) -> Result<Page> {
                     let pack = *packs
                         .get(i)
                         .ok_or_else(|| anyhow::anyhow!("bad pack index"))?;
-                    Loc::Pack {
-                        pack,
-                        off: r.varint()?,
-                        len: r.varint()?,
+                    let (off, len) = (r.varint()?, r.varint()?);
+                    if off.checked_add(len).is_none() {
+                        bail!("bad range in a pack");
                     }
+                    Loc::Pack { pack, off, len }
                 }
                 2 => {
                     let n = r.varint()? as usize;
@@ -250,7 +252,7 @@ pub fn decode_page(buf: &[u8]) -> Result<Page> {
         Ok(Page::Leaf(entries))
     } else {
         let n = r.varint()? as usize;
-        let mut children = Vec::with_capacity(n);
+        let mut children = Vec::with_capacity(room(n));
         let mut prev = String::new();
         for _ in 0..n {
             let key = read_key(&mut r, &prev)?;
@@ -291,7 +293,15 @@ pub fn decode_stored_page(expected: &Hash, stored: &[u8]) -> Result<Page> {
     if &got != expected {
         bail!("page hash mismatch: expected {expected}, got {got}");
     }
-    decode_page(&raw)
+    let page = decode_page(&raw)?;
+    // Lookups search, so a key out of order would be there for some readers only. (Not a rule
+    // of `decode_page`: an intent lists its relocations in any order.)
+    let ascending = match &page {
+        Page::Leaf(es) => es.windows(2).all(|w| w[0].path < w[1].path),
+        Page::Node { children, .. } => children.windows(2).all(|w| w[0].key < w[1].key),
+    };
+    anyhow::ensure!(ascending, "page {expected} has keys out of order");
+    Ok(page)
 }
 
 pub fn is_boundary(level: u8, key: &str) -> bool {

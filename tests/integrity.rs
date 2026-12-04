@@ -1058,3 +1058,62 @@ fn entry(path: &str, loc: Loc) -> Entry {
         loc,
     }
 }
+
+/// Stored bytes decide nothing about how much is allocated, and what they get wrong is an
+/// error: not a panic, not a default.
+#[test]
+fn hostile_bytes_are_errors() {
+    use pail::enc::Writer;
+    use pail::manifest::{Child, decode_page};
+    // A page that claims 2^60 entries, and one that claims as many children.
+    for level in [0u8, 1] {
+        let mut w = Writer::default();
+        w.buf.extend_from_slice(b"PG");
+        w.u8(1);
+        w.u8(level);
+        if level == 0 {
+            w.varint(0);
+        }
+        w.varint(1 << 60);
+        assert!(decode_page(&w.buf).is_err());
+    }
+    // A blob that claims to be huge.
+    let blob = pail::pack::encode_blob(&[7u8; 10_000]);
+    assert_eq!(blob[0], 1, "compressed");
+    assert_eq!(
+        pail::pack::decode_blob(&blob, 10_000).unwrap(),
+        [7u8; 10_000]
+    );
+    for size in [u64::MAX, 1 << 50, 9_999] {
+        if let Ok(b) = pail::pack::decode_blob(&blob, size) {
+            assert_eq!(b, [7u8; 10_000]);
+        }
+    }
+    // Entries out of order or twice: a search would miss a file that is there.
+    let refused = |page: Page| {
+        let built = pail::manifest::build_page(page);
+        assert!(pail::manifest::decode_stored_page(&built.hash, &built.data).is_err());
+    };
+    let inline = || Loc::Inline(b"x".to_vec());
+    for paths in [["b", "a"], ["a", "a"]] {
+        let es = paths.iter().map(|p| entry(p, inline())).collect();
+        refused(Page::Leaf(es));
+        let children = paths
+            .iter()
+            .map(|p| Child {
+                key: p.to_string(),
+                hash: Hash::of(b"c"),
+                files: 1,
+                bytes: 1,
+            })
+            .collect();
+        refused(Page::Node { level: 1, children });
+    }
+    // A range that wraps around.
+    let wraps = Loc::Pack {
+        pack: Hash::of(b"p"),
+        off: u64::MAX,
+        len: 2,
+    };
+    assert!(decode_page(&encode_page(&Page::Leaf(vec![entry("a", wraps)]))).is_err());
+}
