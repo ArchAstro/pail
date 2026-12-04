@@ -123,7 +123,9 @@ impl Ctx {
         Some(self.local.as_ref()?.dir.join("HEAD"))
     }
 
-    async fn store_default_branch(&self) -> Result<String> {
+    /// The default branch as the store has it now, not as remembered: for commands that write,
+    /// or guard a write, by it.
+    pub async fn store_default_branch(&self) -> Result<String> {
         let b = match self.repo.store.get_opt(STORE_HEAD_KEY).await? {
             Some((d, _)) => serde_json::from_slice::<StoreHead>(&d)?.branch,
             // Stores made before HEAD existed: the configured default.
