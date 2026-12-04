@@ -553,6 +553,36 @@ async fn a_refused_lease_delete_does_not_let_a_writer_past_gc() {
     gc.release().await.unwrap();
 }
 
+/// An operation that is dropped half-way (a timeout around it, a cancelled request) lets go of
+/// its lease. It stayed counted, so the process held and refreshed the lease for as long as
+/// it lived, and gc could never run.
+#[tokio::test]
+async fn a_cancelled_write_lets_go_of_its_lease() {
+    let mem = Arc::new(InMemory::new());
+    let good = faulty(&mem, |_, _| Act::Pass);
+    let repo = Repo::with_store(good.clone(), None);
+    let c = commit(&repo, "main", None, &[("a", "a")]).await;
+    commit(&repo, "main", Some(c), &[("b", "b")]).await;
+    let repo = Repo::with_store(
+        faulty(&mem, |op, key| match op {
+            "cas" if key.starts_with("reflog/") => Act::Hang,
+            _ => Act::Pass,
+        }),
+        None,
+    );
+    let rewrite = repo.force_ref("main", c, "T <t@example.com>");
+    tokio::time::timeout(Duration::from_millis(100), rewrite)
+        .await
+        .expect_err("it hangs");
+    for _ in 0..200 {
+        if repo.lease_probe().is_none() && good.list("locks/").await.unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the lease is still held");
+}
+
 // ---------- replies ----------
 
 /// Refuses the first swap of `refs/main` made while armed, though it was done.
