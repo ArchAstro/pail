@@ -172,7 +172,9 @@ impl Store {
             "file" => {
                 let root = PathBuf::from(parsed.path());
                 std::fs::create_dir_all(&root)?;
-                let fs = LocalFileSystem::new_with_prefix(&root)?;
+                // Durable before it is named, as in a bucket: otherwise a power cut can leave a
+                // ref to objects that are empty, and create-only puts never replace those.
+                let fs = LocalFileSystem::new_with_prefix(&root)?.with_fsync(true);
                 Ok(Store {
                     inner: Arc::new(fs),
                     prefix: String::new(),
@@ -665,6 +667,7 @@ fn local_version(b: &[u8]) -> Version {
 
 fn local_cas(root: &FsPath, key: &str, data: &[u8], expected: Option<&Version>) -> Result<Cas> {
     use fs2::FileExt;
+    use std::io::Write;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -685,15 +688,24 @@ fn local_cas(root: &FsPath, key: &str, data: &[u8], expected: Option<&Version>) 
     if !ok {
         return Ok(Cas::Conflict);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let dir = path.parent().context("no directory for the object")?;
+    // The deepest directory that is there already, whose entry for a new one must last too.
+    let there = dir.ancestors().find(|d| d.is_dir()).unwrap_or(root);
+    std::fs::create_dir_all(dir)?;
     // Beside the object, under a name that is never listed (`#` is in no key). The lock is
     // held, so no one else writes it.
     let mut tmp = path.clone().into_os_string();
     tmp.push("#0");
-    std::fs::write(&tmp, data)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
     std::fs::rename(&tmp, &path)?;
+    for d in dir.ancestors() {
+        std::fs::File::open(d)?.sync_all()?;
+        if d == there {
+            break;
+        }
+    }
     Ok(Cas::Ok(local_version(data)))
 }
 
