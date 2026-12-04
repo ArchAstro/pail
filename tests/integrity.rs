@@ -1117,3 +1117,26 @@ fn hostile_bytes_are_errors() {
     };
     assert!(decode_page(&encode_page(&Page::Leaf(vec![entry("a", wraps)]))).is_err());
 }
+
+/// A change list whose inline bytes do not decode is not a change list of empty files: what
+/// lands a commit again takes its tree instead.
+#[tokio::test]
+async fn bad_inline_bytes_in_a_change_list_are_not_empty_files() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+    let c1 = commit(&repo, "main", Some(c0), &[("b", "hello")]).await;
+    let good = repo.store.get(&format!("commits/{}", c1.hex())).await;
+    let text = String::from_utf8(good.unwrap().to_vec()).unwrap();
+    let hex = hex::encode("hello");
+    assert!(text.contains(&hex));
+    let bad = Bytes::from(text.replace(&hex, "zz"));
+    let h = Hash::of(&bad);
+    repo.store
+        .put_new(&format!("commits/{}", h.hex()), bad)
+        .await
+        .unwrap();
+    let delta = repo.delta_of(&h).await.unwrap();
+    let e = delta["b"].clone().unwrap();
+    assert_eq!(e.loc, Loc::Inline(b"hello".to_vec()));
+}
