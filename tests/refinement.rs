@@ -436,11 +436,12 @@ impl Gate {
     }
 
     /// Objects as old as the grace epochs since they were written make them: each epoch
-    /// ages an object by more than gc's grace period.
+    /// ages an object by more than gc's grace period. (By much more: gc reads its clock once,
+    /// and a commit made a second later, on a busy machine, must still count as old.)
     fn aged(&self, mut meta: ObjectMeta) -> ObjectMeta {
         let b = self.book.lock().unwrap();
         let written = b.written.get(meta.location.as_ref()).copied().unwrap_or(0);
-        let age = (b.epoch - written) * (GRACE + 1);
+        let age = (b.epoch - written) * 2 * GRACE;
         meta.last_modified -= chrono::Duration::seconds(age);
         meta
     }
