@@ -313,8 +313,7 @@ func (s *Store) Stat(ctx context.Context, key string) (info ObjInfo, ok bool, er
 	return info, true, nil
 }
 
-// List lists the objects under the directory prefix, keys relative to the store, sorted. A local store's
-// lock and temporary files are left out.
+// List lists the objects under the directory prefix, keys relative to the store, sorted.
 func (s *Store) List(ctx context.Context, prefix string) ([]ObjInfo, error) {
 	// As object_store lists: a prefix names a directory, "refs" and "refs/" alike.
 	var items []ObjInfo
@@ -346,9 +345,6 @@ func (s *Store) List(ctx context.Context, prefix string) ([]ObjInfo, error) {
 			continue
 		}
 		it.Key = it.Key[strip:]
-		if strings.HasPrefix(it.Key, ".lock") || strings.Contains(it.Key, ".tmp") {
-			continue
-		}
 		out = append(out, it)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })

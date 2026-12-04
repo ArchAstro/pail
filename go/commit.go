@@ -99,7 +99,11 @@ var errContended = errors.New("too contended")
 // After an error from the store or a cancelled context the commit may have landed: the reply
 // can be lost. Either way the call withdraws its intent and releases its lease first.
 func (r *Repo) CommitChanges(ctx context.Context, branch string, expected Hash, edits map[string]FileEdit, f CommitFields) (Hash, error) {
-	if err := ValidateBranch(branch); err != nil {
+	validate := ValidateBranch
+	if expected == (Hash{}) {
+		validate = validateNewBranch
+	}
+	if err := validate(branch); err != nil {
 		return Hash{}, err
 	}
 	for path, e := range edits {

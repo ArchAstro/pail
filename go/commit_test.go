@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -323,6 +324,38 @@ func TestPailReadsCommitChanges(t *testing.T) {
 }
 
 func keys(m map[string]string) []string { return sortedKeys(m) }
+
+// A released pail gc does not see a branch with .tmp in its name, so none is created. One that
+// exists is listed, read and committed to like any other, in every kind of store.
+func TestBranchesNamedLikeTemporaryFiles(t *testing.T) {
+	for _, url := range []string{"memory://", "file://" + t.TempDir()} {
+		s, err := store.Open(t.Context(), url, store.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := Init(t.Context(), s, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := mustCommit(t, r, "main", Hash{}, edit("a", "x"))
+		for _, name := range []string{"v1.tmpl", "a.tmp/b"} {
+			if err := r.CreateBranch(t.Context(), name, base); err == nil {
+				t.Errorf("created %s", name)
+			}
+			if _, err := r.CommitChanges(t.Context(), name, Hash{}, edit("a", "x"), testFields); err == nil {
+				t.Errorf("started %s", name)
+			}
+			if _, ok, err := s.Cas(t.Context(), RefKey(name), (&RefValue{Commit: base}).Encode(), nil); !ok || err != nil {
+				t.Fatal(ok, err)
+			}
+			id := mustCommit(t, r, name, base, edit("b", "y"))
+			refs, err := r.ListRefs(t.Context())
+			if err != nil || !slices.Contains(refs, Ref{Name: name, Commit: id}) {
+				t.Errorf("%s: listed %v %v", url, refs, err)
+			}
+		}
+	}
+}
 
 // A caller may edit the bytes ReadFile gave it. They were the cached page's own, so the next
 // commit stored that page with the edited bytes under the file's old hash, unreadable for good.
