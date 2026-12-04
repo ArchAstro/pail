@@ -150,18 +150,22 @@ func TestRefreshKeepsALongWriteAlive(t *testing.T) {
 	base := mustCommit(t, b.repo(nil), "main", Hash{}, nil)
 	var r *Repo
 	slow := false
+	clk := &refresherClock{testClock: b.clock, asleep: make(chan struct{}), wake: make(chan struct{})}
 	r = b.repo(func(q request) error {
 		if !q.done && q.is("put", "commits/") && !slow {
 			slow = true
 			for range 6 {
 				l := r.leases.current
 				was := l.refreshedAt()
+				<-clk.asleep
 				b.clock.advance(leaseTTL / 3)
+				clk.wake <- struct{}{}
 				eventually(t, "a refresh", func() bool { return l.refreshedAt() > was })
 			}
 		}
 		return nil
 	})
+	r.clock = clk
 
 	if err := writes["CommitChanges"](t.Context(), r, base); err != nil {
 		t.Fatal(err)
