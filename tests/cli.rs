@@ -3083,3 +3083,58 @@ fn a_commit_that_died_after_publishing_is_picked_up_by_sync() {
     pail(&a, &["sync"]);
     assert!(pail(&a, &["status"]).contains("clean"));
 }
+
+/// A directory swapped for a symlink: its tracked files are gone, not whatever the link shows.
+#[test]
+fn a_symlink_in_a_tracked_path_leads_nowhere() {
+    let (_tmp, t) = temp();
+    let (store, a, b) = pair(&t);
+    write(&a.join("d/x"), "same");
+    write(&a.join("keep"), "k");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "d"]);
+    pail(&b, &["sync"]);
+    write(&t.join("outside/x"), "same");
+
+    // Deleting d/x upstream must not delete outside/x through the link.
+    std::fs::remove_dir_all(b.join("d")).unwrap();
+    std::os::unix::fs::symlink("../outside", b.join("d")).unwrap();
+    std::fs::remove_file(a.join("d/x")).unwrap();
+    pail(&a, &["commit", "-a", "-m", "drop d/x"]);
+    pail(&b, &["sync"]);
+    assert_eq!(read(&t.join("outside/x")), "same");
+
+    // Committing the swap stores the link and no file under it.
+    write(&a.join("d/x"), "same");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "d again"]);
+    std::fs::remove_dir_all(a.join("d")).unwrap();
+    std::os::unix::fs::symlink("../outside", a.join("d")).unwrap();
+    write(&t.join("outside/x"), "secret");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "link"]);
+    assert_eq!(pail(&t, &["--store", &store, "ls", "-r"]), "d\nkeep\n");
+}
+
+/// A tracked file that can't be looked at is not a deleted one.
+#[test]
+fn an_unreadable_directory_is_not_a_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    write(&a.join("d/x"), "x");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "x"]);
+    let mode = |m| std::fs::set_permissions(a.join("d"), PermissionsExt::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(a.join("d")).is_ok() {
+        mode(0o755); // running as root: nothing is unreadable
+        return;
+    }
+    let out = cmd(&a, &["add", "-A"]).output().unwrap();
+    mode(0o755);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("d/x"));
+    assert_eq!(pail(&a, &["diff", "--staged"]), "");
+    assert_eq!(pail(&t, &["--store", &store, "ls", "-r"]), "d/x\n");
+}
