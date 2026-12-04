@@ -116,6 +116,43 @@ func TestS3RetriesWithTheNewCredential(t *testing.T) {
 	}
 }
 
+// s3At is an S3 store whose requests handler answers.
+func s3At(t *testing.T, handler http.HandlerFunc) *Store {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ENDPOINT", srv.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	s, err := Open(context.Background(), "s3://bucket/p", Options{Credentials: Static{AWS: &AWSKeys{AccessKeyID: "a", SecretAccessKey: "b"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// S3 answers a create-only write with 409 when another request to the key is under way, a
+// delete too: the object may not exist, so a commit that took it as stored could name nothing.
+func TestS3ConflictOnCreateIsNotExistence(t *testing.T) {
+	var mu sync.Mutex
+	var puts int
+	s := s3At(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if puts++; puts == 1 {
+			w.WriteHeader(http.StatusConflict)
+			w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code><Message>conflict</Message></Error>`))
+		}
+	})
+	created, err := s.PutNew(context.Background(), "packs/x", []byte("x"))
+	if err != nil || !created || puts != 2 {
+		t.Fatalf("created=%v %v after %d requests", created, err, puts)
+	}
+	puts = 0
+	if _, swapped, err := s.Cas(context.Background(), "refs/x", []byte("x"), nil); err != nil || swapped || puts != 1 {
+		t.Fatalf("swapped=%v %v after %d requests, want a conflict after one", swapped, err, puts)
+	}
+}
+
 // Some S3 APIs answer a create-only write of an existing object with 304: it exists.
 func TestS3NotModifiedOnCreateMeansItExists(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

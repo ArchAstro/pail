@@ -84,9 +84,12 @@ func s3Error(err error) error {
 		switch status := re.HTTPStatusCode(); {
 		case status == http.StatusNotFound:
 			return fmt.Errorf("%w: %w", ErrNotFound, err)
-		case status == http.StatusPreconditionFailed, status == http.StatusConflict, status == http.StatusNotModified:
+		case status == http.StatusConflict:
+			// A concurrent write or delete of the key was under way. This one did not apply, but
+			// the object may not exist either.
+			return fmt.Errorf("%w: %w: %w", ErrPrecondition, errBusy, err)
+		case status == http.StatusPreconditionFailed, status == http.StatusNotModified:
 			// 304: some S3 APIs answer If-None-Match: * on an existing object with it.
-			// 409: a concurrent conditional write to the key won; this one did not apply.
 			return fmt.Errorf("%w: %w", ErrPrecondition, err)
 		case status == http.StatusUnauthorized:
 			return fmt.Errorf("%w: %w", ErrUnauthenticated, err)
