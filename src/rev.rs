@@ -63,13 +63,18 @@ pub struct GitIndex {
     pub commits: std::collections::HashSet<Hash>,
 }
 
-/// Turn a plain path into a `file://` URL; leave URLs alone.
+/// Turn a plain path into a `file://` URL; leave URLs alone. `#` and `?` would end the URL's
+/// path, so that `b#1` and `b#2` were both the store `b`.
 pub fn store_url(s: &str) -> Result<String> {
     if s.contains("://") {
         return Ok(s.to_string());
     }
     let p = std::path::absolute(s)?;
-    Ok(format!("file://{}", p.display()))
+    let p = p.display().to_string();
+    Ok(format!(
+        "file://{}",
+        p.replace('#', "%23").replace('?', "%3F")
+    ))
 }
 
 impl Ctx {

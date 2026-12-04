@@ -3804,3 +3804,20 @@ fn auth_remove_stays_in_the_extensions_directory() {
     assert_eq!(read(&t.join("mine/file")), "keep");
     assert!(!o.status.success(), "{o:?}");
 }
+
+#[test]
+fn store_paths_with_url_characters_are_different_stores() {
+    let (_tmp, t) = temp();
+    for dir in ["s#1", "s#2", "s?1"] {
+        pail(&t, &["init", dir]);
+        write(&t.join("f"), dir);
+        pail(
+            &t,
+            &["--store", dir, "put", "main", "-m", "f", "--file", "f=f"],
+        );
+    }
+    for dir in ["s#1", "s#2", "s?1"] {
+        assert_eq!(pail(&t, &["--store", dir, "cat", "f"]), dir);
+    }
+    assert!(!t.join("s").exists(), "nothing was written to another path");
+}
