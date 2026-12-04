@@ -3567,3 +3567,28 @@ fn files_with_names_that_are_not_utf8_are_reported() {
     pail(&a, &["add", "plain"]);
     pail(&a, &["commit", "-m", "plain"]);
 }
+
+#[test]
+fn add_and_restore_refuse_paths_that_name_nothing() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    write(&a.join(".gitignore"), "*.log\n");
+    write(&a.join("real"), "1");
+    write(&a.join("x.log"), "ignored");
+    std::fs::create_dir(a.join("empty")).unwrap();
+    for bad in [&["add", "reel"][..], &["add", "x.log"], &["add", "real", "reel"]] {
+        assert!(pail_fails(&a, bad).starts_with("error: "));
+        assert_eq!(pail(&a, &["diff", "--staged"]), "");
+    }
+    pail(&a, &["add", "empty", "real"]);
+    pail(&a, &["add", "."]);
+    pail(&a, &["commit", "-m", "real"]);
+    std::fs::remove_file(a.join("real")).unwrap();
+    pail_fails(&a, &["restore", "reel"]);
+    // Staging a deletion twice is fine (hooks restage what is staged).
+    pail(&a, &["add", "real"]);
+    pail(&a, &["add", "real"]);
+    pail(&a, &["unstage", "real"]);
+    pail(&a, &["restore", "real"]);
+    assert_eq!(read(&a.join("real")), "1");
+}
