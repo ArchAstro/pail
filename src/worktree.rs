@@ -174,6 +174,9 @@ pub struct Worktree {
     /// Set by `commit` and `sync` when the branch turned out to have been rewritten since the
     /// base.
     pub rewritten: Option<Rewritten>,
+    /// Set by `commit` when it published but could not bring the files others changed into
+    /// this working copy, which then stays at its old base: why.
+    pub stayed: Option<String>,
 }
 
 fn dot(root: &Path) -> PathBuf {
@@ -770,6 +773,7 @@ impl Worktree {
             head,
             stage,
             rewritten: None,
+            stayed: None,
         })
     }
 
@@ -823,6 +827,7 @@ impl Worktree {
             head,
             stage: BTreeMap::new(),
             rewritten: None,
+            stayed: None,
         };
         let mut cache = HashMap::new();
         for e in &entries {
@@ -1339,20 +1344,10 @@ impl Worktree {
                 done => break done?,
             }
         };
-        // The branch may have advanced under us (replayed commit). Bring in others' changes.
-        let old_base = self.head.base;
-        let landed_parent = self.repo.commit_obj(&out.commit).await?.parent;
-        self.rewritten = self.rewritten_to(&out.lineage, landed_parent).await?;
-        self.head.base = Some(out.commit);
-        self.head.lineage = out.lineage.clone();
-        // The version belongs to the ref at `out.head`; it is only a known head for this base
-        // when the commit is the tip (not the middle of a combined batch).
-        self.head.known = (out.head == out.commit).then(|| KnownRef {
-            version: out.version.clone(),
-            recent: out.recent.clone(),
-        });
-        self.save_head()?;
-        let staged: Vec<String> = self.stage.keys().cloned().collect();
+        // The commit is published: nothing below may make it look as if it were not.
+        if let Err(e) = self.follow_commit(&out).await {
+            self.stayed = Some(format!("{e:#}"));
+        }
         // The committed snapshots are now shared content: hand them to the blob store so other
         // working copies clone them instead of fetching.
         if let Some(blobs) = &self.repo.blobs {
@@ -1360,7 +1355,7 @@ impl Worktree {
                 if let Staged::Put { hash, .. } = s {
                     let f = pending.join(hash.hex());
                     if f.exists() {
-                        blobs.adopt(hash, &f)?;
+                        let _ = blobs.adopt(hash, &f);
                     }
                 }
             }
@@ -1368,17 +1363,6 @@ impl Worktree {
         self.stage.clear();
         self.save_stage()?;
         let _ = std::fs::remove_dir_all(&pending);
-        if landed_parent != old_base {
-            let from = self.repo.root_of(old_base).await?;
-            let to = self.repo.root_of(landed_parent).await?;
-            let theirs: Vec<Change> = self.repo.diff(from, to).await?;
-            let theirs: Vec<Change> = theirs
-                .into_iter()
-                .filter(|c| !staged.contains(&c.path))
-                .collect();
-            self.apply_changes(&theirs).await?;
-            self.set_orig_head(old_base)?;
-        }
         if let Some(from) = out.replayed_from {
             hooks.notify(
                 "post-rewrite",
@@ -1388,6 +1372,40 @@ impl Worktree {
         }
         hooks.notify("post-commit", &[], None);
         Ok((out, message))
+    }
+
+    /// Move this working copy to the commit it just published, bringing in what others changed
+    /// since its base. The files move first and the base last, so that dying in between leaves
+    /// a `sync` to do and not files that look like edits undoing the others' work. If local
+    /// files are in the way, nothing moves.
+    async fn follow_commit(&mut self, out: &crate::repo::CommitOutcome) -> Result<()> {
+        let old_base = self.head.base;
+        let parent = self.repo.commit_obj(&out.commit).await?.parent;
+        self.rewritten = self.rewritten_to(&out.lineage, parent).await?;
+        if parent != old_base {
+            let from = self.repo.root_of(old_base).await?;
+            let to = self.repo.root_of(parent).await?;
+            let mut theirs: Vec<Change> = self.repo.diff(from, to).await?;
+            theirs.retain(|c| !self.stage.contains_key(&c.path));
+            let blocked = self.in_the_way(&self.status().await?, &theirs)?;
+            if !blocked.is_empty() {
+                bail!("others changed {}, which you have here too", blocked.join(", "));
+            }
+            self.apply_changes(&theirs).await?;
+        }
+        self.head.base = Some(out.commit);
+        self.head.lineage = out.lineage.clone();
+        // The version belongs to the ref at `out.head`; it is only a known head for this base
+        // when the commit is the tip (not the middle of a combined batch).
+        self.head.known = (out.head == out.commit).then(|| KnownRef {
+            version: out.version.clone(),
+            recent: out.recent.clone(),
+        });
+        self.save_head()?;
+        if parent != old_base {
+            self.set_orig_head(old_base)?;
+        }
+        Ok(())
     }
 
     /// Apply tree changes to disk and the stat cache.
