@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,8 +15,9 @@ import (
 )
 
 // Repo is a pail repository in a store (src/repo.rs). Immutable objects it reads are checked
-// against their hashes and cached in memory. It is safe for concurrent use; writes running
-// at once share one lease.
+// against their hashes and cached in memory: the commits, pages and entries it returns are the
+// cache's, not to be written to. It is safe for concurrent use; writes running at once share
+// one lease.
 type Repo struct {
 	Store *store.Store
 	// MaxObject, when positive, bounds every object the repository reads (a commit, a page,
@@ -416,7 +418,9 @@ func (r *Repo) ReadFile(ctx context.Context, e Entry) ([]byte, error) {
 	var data []byte
 	switch e.Loc.Kind {
 	case Inline:
-		data = e.Loc.Data
+		// A copy: the caller may write to what it gets, and the entry's bytes are the cached
+		// page's, which the next commit stores again.
+		data = slices.Clone(e.Loc.Data)
 	case Packed:
 		if e.Loc.Len == 0 || e.Loc.Len > 1<<40 || e.Loc.Off > 1<<50 {
 			return nil, fmt.Errorf("%w: %s: implausible pack range", ErrCorrupt, e.Path)
