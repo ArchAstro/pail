@@ -621,6 +621,57 @@ fn refusing_once(mem: &Arc<InMemory>) -> (Store, Arc<AtomicBool>) {
     (store, armed)
 }
 
+/// S3 answers 409 to a create that met another in flight, and says to try again: the object
+/// may not be there. Taking it for "already stored" let a commit name a missing object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_that_met_another_is_tried_again() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let stored: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = stored.clone();
+    std::thread::spawn(move || {
+        let mut n = 0;
+        for r in server.incoming_requests() {
+            n += 1;
+            let (code, body) = if n % 2 == 1 {
+                (
+                    409,
+                    "<Error><Code>ConditionalRequestConflict</Code></Error>",
+                )
+            } else {
+                log.lock().unwrap().push(r.url().to_string());
+                (200, "")
+            };
+            let etag = tiny_http::Header::from_bytes("ETag", "\"1\"").unwrap();
+            let _ = r.respond(
+                tiny_http::Response::from_string(body)
+                    .with_status_code(code)
+                    .with_header(etag),
+            );
+        }
+    });
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(format!("http://{addr}"))
+        .with_allow_http(true)
+        .with_bucket_name("b")
+        .with_region("us-east-1")
+        .with_access_key_id("x")
+        .with_secret_access_key("x")
+        .build()
+        .unwrap();
+    let store = Store::from_object_store("s3://b", Arc::new(s3));
+    store
+        .put_new("pages/p", Bytes::from_static(b"page"))
+        .await
+        .unwrap();
+    assert_eq!(stored.lock().unwrap().len(), 1, "the page was not stored");
+    let made = store.cas("refs/b", Bytes::from_static(b"{}"), None).await;
+    assert!(
+        matches!(made, Ok(pail::store::Cas::Ok(_))),
+        "a 409 is not another writer's branch"
+    );
+}
+
 // ---------- local copies ----------
 
 // ---------- trees ----------

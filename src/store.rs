@@ -441,6 +441,14 @@ impl Store {
                 .await
             {
                 Ok(_) => Ok(true),
+                // S3's "another write of this key is in flight, try again": nothing is stored
+                // yet, and the other may fail. `retry` takes a generic error as transient.
+                Err(e @ object_store::Error::AlreadyExists { .. }) if is_409(&e) => {
+                    Err(object_store::Error::Generic {
+                        store: "S3",
+                        source: Box::new(e),
+                    })
+                }
                 Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
                 // Some S3 implementations answer a lost If-None-Match race with 412.
                 Err(object_store::Error::Precondition { .. }) => Ok(false),
@@ -493,17 +501,26 @@ impl Store {
             self.inner
                 .put_opts(&path, PutPayload::from(data.clone()), opts.clone())
         };
-        let result = match attempt().await {
+        let mut result = match attempt().await {
             Err(object_store::Error::Unauthenticated { .. }) if self.drop_credentials() => {
                 attempt().await
             }
             r => r,
         };
+        // Nor did a 409 write anything, and it does not say that another write won.
+        for wait in [50, 200, 800] {
+            if !matches!(&result, Err(e) if is_409(e)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            result = attempt().await;
+        }
         match result {
             Ok(r) => Ok(Cas::Ok(Version {
                 etag: r.e_tag,
                 version: r.version,
             })),
+            Err(e) if is_409(&e) => Err(e).with_context(|| format!("cas {key}")),
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => Ok(Cas::Conflict),
             Err(e) => Err(e).with_context(|| format!("cas {key}")),
@@ -593,6 +610,22 @@ impl Store {
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
+}
+
+/// Whether the store answered 409, which `object_store` reports as "already exists", like a
+/// failed `If-None-Match` (412). Its error keeps the status only in its text.
+fn is_409(e: &object_store::Error) -> bool {
+    let mut at: Option<&dyn std::error::Error> = Some(e);
+    while let Some(e) = at {
+        // Innermost: the outer ones' texts repeat it after the object's path.
+        if e.source().is_none() {
+            return e
+                .to_string()
+                .starts_with("Server returned non-2xx status code: 409");
+        }
+        at = e.source();
+    }
+    false
 }
 
 /// Files of a `file://` store that are not objects: its lock, and the temporary files of
