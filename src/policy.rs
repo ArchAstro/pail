@@ -159,7 +159,7 @@ impl Policy {
             );
         }
         for glob in p.branches.keys() {
-            if glob.is_empty() || glob[..glob.len() - 1].contains('*') {
+            if glob.is_empty() || glob.find('*').is_some_and(|i| i + 1 < glob.len()) {
                 bail!("branch pattern {glob:?}: use an exact name or a single trailing *");
             }
         }
@@ -504,6 +504,20 @@ pub async fn gcs_downscope(source_token: &str, boundary: &Value) -> Result<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pattern_has_one_star_at_its_end() {
+        let parse = |glob: &str| {
+            let doc = serde_json::json!({"version": 1, "branches": {glob: {"writers": ["x"]}}});
+            Policy::parse(doc.to_string().as_bytes())
+        };
+        for good in ["main", "release/*", "*", "é", "é*"] {
+            assert!(parse(good).is_ok(), "{good}");
+        }
+        for bad in ["", "a*b", "**", "*é"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 
     fn policy() -> Policy {
         Policy::parse(

@@ -24,7 +24,7 @@ use crate::pack::{
     CHUNK_THRESHOLD, INLINE_MAX, PACK_MAX, PackBuilder, chunk_key, chunk_spans, decode_blob,
     encode_blob, pack_key,
 };
-use crate::store::{Cas, NotStoredError, Store, Version};
+use crate::store::{Cas, Store, Version};
 use serde::{Deserialize, Serialize};
 
 /// Requests in flight per operation (manifest pages, uploads). File contents are fetched
@@ -2963,13 +2963,17 @@ impl Repo {
         let mut prepared = vec![];
         let mut batch: Vec<Landed> = vec![];
         for (intent, mut delta, relocs) in intents {
+            if batch.len() == BATCH_MAX {
+                break; // the rest land in the next round
+            }
             let other = intent.id != mine.id;
             if other && !named_objects(&delta, &relocs).all(|k| stored.contains(&k)) {
                 combine_trace(|| format!("skip {} (its objects are gone)", intent.id));
                 continue;
             }
             // An intent whose paths changed since its base is skipped: its writer sees the
-            // conflict itself.
+            // conflict itself. So is another's that cannot be judged at all (its base is gone or
+            // damaged): that must not stop this writer's own change.
             let applies = async {
                 let base_root = self.root_of(intent.base).await?;
                 if other {
@@ -2979,20 +2983,13 @@ impl Repo {
                     .await
             };
             if let Err(e) = applies.await {
-                let base_gone = other && e.downcast_ref::<NotStoredError>().is_some();
-                let invalid = other && e.downcast_ref::<InvalidChangeError>().is_some();
-                if !base_gone && !invalid && e.downcast_ref::<ConflictError>().is_none() {
+                if !other && e.downcast_ref::<ConflictError>().is_none() {
                     return Err(e);
                 }
                 combine_trace(|| {
                     format!(
-                        "skip {} ({}) base {:?} parent {}",
+                        "skip {} ({e:#}) base {:?} parent {}",
                         intent.id,
-                        match (base_gone, invalid) {
-                            (true, _) => "base gone",
-                            (_, true) => "invalid",
-                            _ => "conflict",
-                        },
                         intent.base.map(|h| h.short()),
                         parent.short()
                     )
@@ -3097,6 +3094,9 @@ const COMBINER_TAKEOVER: Duration = Duration::from_millis(1500);
 const DIRECT_ATTEMPTS: u32 = 2;
 /// How many landed intents a ref remembers.
 const RECENT_MAX: usize = 512;
+/// How many intents a round lands. A writer finds its landed intent in `recent` or takes it for
+/// a conflict, so a batch must fit there, and stay there for a round after its own.
+const BATCH_MAX: usize = RECENT_MAX / 2;
 /// How many rewrites back a client follows a branch's history.
 const REWRITE_CHAIN_MAX: usize = 256;
 /// Intents older than this are ignored: their writers have given up (`COMMIT_DEADLINE`).
