@@ -49,6 +49,10 @@ fn version_token(m: &object_store::ObjectMeta) -> String {
 
 pub enum Cas {
     Ok(Version),
+    /// The object was not at the expected version. Usually another writer's doing, but it can
+    /// be this swap's own: the cloud SDK sends a conditional write again after a 5xx, and if
+    /// the first one was done, the second finds the version moved. A caller that would report
+    /// a failure looks for its own write first.
     Conflict,
 }
 
@@ -494,8 +498,8 @@ impl Store {
             mode,
             ..Default::default()
         };
-        // A refused credential means nothing was written, so asking again is safe; any other
-        // outcome is final (a retried CAS could not tell its own earlier success from a loss).
+        // A refused credential means nothing was written, so asking again is safe. Nothing else
+        // is tried again here (but see [`Cas::Conflict`] for what the SDK does).
         let path = self.path(key);
         let attempt = || {
             self.inner
