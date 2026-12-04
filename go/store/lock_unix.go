@@ -3,6 +3,7 @@
 package store
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"syscall"
@@ -16,4 +17,17 @@ func inode(st fs.FileInfo) uint64 {
 		return sys.Ino
 	}
 	return 0
+}
+
+// syncDir flushes a directory's entries to disk. A file system that cannot is left to itself.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
+	}
+	return nil
 }

@@ -129,16 +129,56 @@ func (f *File) info(key string, st fs.FileInfo) ObjInfo {
 // out in both languages, and no object's name has a "#" in it.
 func tmpName(p string) string { return p + "#" + strconv.FormatUint(rand.Uint64(), 10) }
 
+// writeTmp writes data to a temporary file beside p and flushes it to disk: a power failure
+// after it gets its name must not leave an object of the right name and no content, which every
+// later write would take as stored already.
 func writeTmp(p string, data []byte) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := mkdirs(filepath.Dir(p)); err != nil {
 		return "", err
 	}
 	tmp := tmpName(p)
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	fh, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return "", err
+	}
+	_, err = fh.Write(data)
+	if err == nil {
+		err = fh.Sync()
+	}
+	if cerr := fh.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
 	return tmp, nil
+}
+
+// mkdirs is MkdirAll that flushes the entries of the directories it makes.
+func mkdirs(dir string) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
+	}
+	parent := filepath.Dir(dir)
+	if parent != dir {
+		if err := mkdirs(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return syncDir(parent)
+}
+
+// replace gives the temporary file tmp the name p, whatever had it, for good.
+func replace(tmp, p string) error {
+	if err := os.Rename(tmp, p); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return syncDir(filepath.Dir(p))
 }
 
 func (f *File) Put(_ context.Context, key string, data []byte, cond Cond) (Version, error) {
@@ -156,8 +196,7 @@ func (f *File) Put(_ context.Context, key string, data []byte, cond Cond) (Versi
 	if err != nil {
 		return Version{}, err
 	}
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
+	if err := replace(tmp, p); err != nil {
 		return Version{}, err
 	}
 	return localVersion(data), nil
@@ -167,26 +206,28 @@ func (f *File) Put(_ context.Context, key string, data []byte, cond Cond) (Versi
 // cannot overwrite one created without the lock (the Rust pail's immutable writes); the lock
 // orders it with the Rust pail's create-if-absent swaps, which check and then rename.
 func (f *File) create(p string, data []byte) (Version, error) {
+	tmp, err := writeTmp(p, data) // before the lock: a pack takes a while
+	if err != nil {
+		return Version{}, err
+	}
+	defer os.Remove(tmp)
 	unlock, err := f.lock()
 	if err != nil {
 		return Version{}, err
 	}
 	defer unlock()
-	tmp, err := writeTmp(p, data)
-	if err != nil {
+	err = os.Link(tmp, p)
+	if err != nil && !errors.Is(err, fs.ErrExist) {
 		return Version{}, err
 	}
-	{
-		err := os.Link(tmp, p)
-		os.Remove(tmp)
-		if errors.Is(err, fs.ErrExist) {
-			return Version{}, ErrPrecondition
-		}
-		if err != nil {
-			return Version{}, err
-		}
-		return localVersion(data), nil
+	// One that exists too: whoever made it may not have flushed its name yet.
+	if serr := syncDir(filepath.Dir(p)); serr != nil {
+		return Version{}, serr
 	}
+	if err != nil {
+		return Version{}, ErrPrecondition
+	}
+	return localVersion(data), nil
 }
 
 func (f *File) lock() (func(), error) {
@@ -222,8 +263,7 @@ func (f *File) swap(p string, data []byte, expected *Version) (Version, error) {
 	if err != nil {
 		return Version{}, err
 	}
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
+	if err := replace(tmp, p); err != nil {
 		return Version{}, err
 	}
 	return localVersion(data), nil
