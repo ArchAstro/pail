@@ -565,11 +565,13 @@ impl Store {
             0 => 0,
             n => n + 1,
         };
-        let items: Vec<_> = match self.retry(|| self.inner.list(Some(&p)).try_collect()).await {
-            Ok(v) => v,
-            Err(object_store::Error::NotFound { .. }) => vec![],
-            Err(e) => return Err(e.into()),
-        };
+        // Every store lists an unused prefix as empty. "Not found" is something else (a missing
+        // bucket, a proxy without the route), and never means that there is nothing: gc would
+        // read that as no branches.
+        let items: Vec<_> = self
+            .retry(|| self.inner.list(Some(&p)).try_collect())
+            .await
+            .with_context(|| format!("list {prefix}"))?;
         let mut out: Vec<ObjInfo> = items
             .into_iter()
             .map(|m| ObjInfo {
