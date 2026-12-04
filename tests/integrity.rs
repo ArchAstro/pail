@@ -392,6 +392,32 @@ async fn gc_stops_at_a_rewrite_record_it_cannot_read() {
     assert!(client(&url).commit_obj(&c1).await.is_ok());
 }
 
+/// gc deletes the objects it knows how to mark, and nothing else that lives beside them.
+#[tokio::test]
+async fn gc_leaves_objects_it_does_not_know() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    commit(&repo, "main", None, &[("a", &big("a"))]).await;
+    let junk = Hash::of(b"junk").hex();
+    let foreign = [
+        format!("packs/{junk}.idx"),
+        format!("packs/{junk}"),
+        format!("commits/{junk}.sig"),
+        "pages/README".to_string(),
+        "chunks/v2/abc".to_string(),
+    ];
+    for k in &foreign {
+        repo.store.put(k, Bytes::from_static(b"?")).await.unwrap();
+    }
+    let garbage = format!("chunks/{junk}");
+    repo.store
+        .put(&garbage, Bytes::from_static(b"?"))
+        .await
+        .unwrap();
+    let report = collect(&repo).await.unwrap();
+    assert_eq!(report.deleted, [garbage]);
+}
+
 // ---------- leases and clocks ----------
 
 /// A clock whose wall time is off, and whose monotonic time a test can move.
