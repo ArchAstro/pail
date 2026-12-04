@@ -1173,6 +1173,22 @@ impl Worktree {
                     }
                 }
             }
+            if disk.contains_key(&p) {
+                // A file became a directory or the reverse: what the disk has no room for goes,
+                // even if only the new path was named.
+                let clash: Vec<String> = ancestors(&p)
+                    .filter(|a| index.contains_key(*a))
+                    .map(str::to_string)
+                    .chain(under(&index, &p).cloned())
+                    .collect();
+                for q in clash {
+                    if base.contains_key(&q) {
+                        self.stage.insert(q, Staged::Del);
+                    } else {
+                        self.stage.remove(&q);
+                    }
+                }
+            }
             if self.stage.get(&p) != before.as_ref() {
                 n += 1;
             }
