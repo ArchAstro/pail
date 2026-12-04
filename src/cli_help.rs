@@ -112,8 +112,9 @@ Examples:
 
 Committing publishes: the branch moves in one atomic write (CAS). If another writer moved
 the branch since your base and touched different paths, your change is replayed on top of
-theirs and their changes appear in your working copy. Overlapping paths fail with exit 4:
-`pail sync`, then commit again.
+theirs and their changes appear in your working copy; if they touch files you have edited or
+not added, the commit is still published, but the working copy stays where it was and a
+warning names the files. Overlapping paths fail with exit 4: `pail sync`, then commit again.
 
 Hooks run in this order (see core.hooksPath):
   pre-commit → commit-msg <file> → [commit written] → pre-publish → publish
@@ -122,7 +123,7 @@ A refusing hook fails the command with exit code 3; PAIL_TRACE_HOOKS=<file> logs
 
 pub const SYNC: &str = "\
 Brings in commits other writers published, updating files you have not changed. Refuses if
-an incoming change touches a path you changed locally. Runs the post-sync hook and records
+an incoming change touches a path you changed locally, or an untracked or ignored file. Runs the post-sync hook and records
 ORIG_HEAD.";
 
 pub const BRANCH: &str = "\
@@ -139,7 +140,8 @@ Examples:
   pail switch feature
   pail switch -c fix                       # create `fix` at the current base and switch
 
-Requires a clean working copy. Runs post-checkout <prev> <new> 1 and records ORIG_HEAD.";
+Requires a clean working copy, and no untracked or ignored file where the branch has one.
+Runs post-checkout <prev> <new> 1 and records ORIG_HEAD.";
 
 pub const LAND: &str = "\
 Examples:
