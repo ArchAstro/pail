@@ -414,3 +414,44 @@ func TestAFileAndADirectoryOfOneNameConflict(t *testing.T) {
 		})
 	}
 }
+
+// In a directory a branch a/b keeps a directory a, which is no branch, and does not keep one
+// from being created once a/b is gone.
+func TestFileStoreBranchesUnderBranches(t *testing.T) {
+	s, err := store.Open(t.Context(), "file://"+t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Init(t.Context(), s, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := mustCommit(t, r, "main", Hash{}, edit("a", "x"))
+	if err := r.CreateBranch(t.Context(), "a/b/c", base); err != nil {
+		t.Fatal(err)
+	}
+	absent := func(name string) {
+		t.Helper()
+		if _, _, ok, err := r.ReadRef(t.Context(), name); ok || err != nil {
+			t.Errorf("read %s: %v %v", name, ok, err)
+		}
+		if _, ok, err := s.Stat(t.Context(), RefKey(name)); ok || err != nil {
+			t.Errorf("stat %s: %v %v", name, ok, err)
+		}
+	}
+	absent("a")
+	absent("main/x")
+	if err := r.CreateBranch(t.Context(), "a", base); err == nil || errors.Is(err, ErrExists) {
+		t.Errorf("created a beside a/b/c: %v", err)
+	}
+	if err := r.DeleteBranch(t.Context(), "a/b/c", base); err != nil {
+		t.Fatal(err)
+	}
+	absent("a")
+	if err := r.CreateBranch(t.Context(), "a", base); err != nil {
+		t.Errorf("create a: %v", err)
+	}
+	if got := head(t, r, "a"); got != base {
+		t.Errorf("a is at %s", got.Short())
+	}
+}
