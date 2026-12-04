@@ -3513,3 +3513,20 @@ fn worktree_remove_keeps_untracked_files() {
     pail(&a, &["worktree", "remove", "../wt"]);
     assert!(!t.join("wt").exists());
 }
+
+/// A checkout that fails leaves nothing behind, locally or in the store.
+#[test]
+fn a_failed_checkout_can_be_retried() {
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    pail_fails(&t, &["clone", &store, "new", "--branch", "typo"]);
+    assert!(!t.join("new").exists());
+    std::fs::create_dir(t.join("empty")).unwrap();
+    pail_fails(&t, &["clone", &store, "empty", "--branch", "typo"]);
+    pail(&t, &["clone", &store, "empty"]);
+    write(&t.join("full/f"), "f");
+    pail_fails(&a, &["worktree", "add", "../full", "-b", "feature"]);
+    assert_eq!(read(&t.join("full/f")), "f");
+    assert!(!pail(&a, &["branch"]).contains("feature"));
+    pail(&a, &["worktree", "add", "../wt", "-b", "feature"]);
+}
