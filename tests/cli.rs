@@ -3365,3 +3365,91 @@ fn damaged_staged_content_is_not_committed() {
         "the whole content"
     );
 }
+
+/// `pail serve` for the buckets under `t`, and its port.
+fn serve(t: &Path) -> (Child, u16) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let root = format!("file://{}", t.display());
+    let addr = format!("127.0.0.1:{port}");
+    let server = Child(
+        cmd(
+            t,
+            &["serve", "--store", &root, "--addr", &addr, "--allow-anonymous"],
+        )
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    for _ in 0..500 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (server, port)
+}
+
+/// A relay to a local port that holds back requests for packs for `delay`; its port.
+fn slow_packs(to: u16, delay: std::time::Duration) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for client in l.incoming().flatten() {
+            let mut server = std::net::TcpStream::connect(("127.0.0.1", to)).unwrap();
+            let (mut c, mut s) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut s, &mut c);
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            });
+            let mut client = client;
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 65536];
+                while let Ok(n) = client.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if String::from_utf8_lossy(&buf[..n]).contains("/packs/") {
+                        std::thread::sleep(delay);
+                    }
+                    if server.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    port
+}
+
+/// A file edited while the rest of its checkout is still arriving: the edit shows.
+#[test]
+fn an_edit_during_a_checkout_is_seen() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    write(&a.join("early"), "1111");
+    write(&a.join("late"), &"late\n".repeat(1000));
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "files"]);
+    let (_server, port) = serve(&t);
+    let port = slow_packs(port, std::time::Duration::from_millis(2500));
+    let store = format!("http://127.0.0.1:{port}/bucket");
+    let clone = cmd(&t, &["clone", &store, "c"]).spawn().unwrap();
+    let early = t.join("c/early");
+    for _ in 0..1000 {
+        if std::fs::read_to_string(&early).is_ok_and(|s| s == "1111") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write(&early, "2222");
+    assert!(clone.wait_with_output().unwrap().status.success());
+    let st = pail(&t.join("c"), &["status"]);
+    assert!(st.contains("M early"), "{st}");
+}

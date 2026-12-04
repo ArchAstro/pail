@@ -142,6 +142,21 @@ struct StatEntry {
     hash: Hash,
 }
 
+impl StatEntry {
+    /// `md` must be no newer than the content it is recorded for: taken before reading it, or
+    /// right after writing it. An edit in between then shows as one.
+    fn new(md: &std::fs::Metadata, kind: Kind, hash: Hash) -> StatEntry {
+        StatEntry {
+            mtime: md.mtime(),
+            mtime_ns: md.mtime_nsec(),
+            size: md.size(),
+            ino: md.ino(),
+            kind: kind.into(),
+            hash,
+        }
+    }
+}
+
 /// What a path looks like on disk.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiskFile {
@@ -385,9 +400,30 @@ pub struct Checkout {
     /// source and artifact mtimes (cargo, make) see seeded build output as up to date.
     pub donor: Option<PathBuf>,
     pub stats: CloneStats,
+    /// The lstat of each path as it was written.
+    pub placed: Placed,
+}
+
+pub type Placed = Arc<std::sync::Mutex<HashMap<String, std::fs::Metadata>>>;
+
+/// Note what the file just written to `path` looks like.
+fn place(placed: &Placed, root: &Path, path: &str) -> Result<()> {
+    let md = std::fs::symlink_metadata(root.join(path))?;
+    placed.lock().unwrap().insert(path.to_string(), md);
+    Ok(())
 }
 
 impl Checkout {
+    /// Put the files written for `entries` in the stat cache.
+    fn record(&self, cache: &mut HashMap<String, StatEntry>, entries: &[Entry]) {
+        let placed = self.placed.lock().unwrap();
+        for e in entries {
+            if let Some(md) = placed.get(&e.path) {
+                cache.insert(e.path.clone(), StatEntry::new(md, e.kind, e.hash));
+            }
+        }
+    }
+
     /// Clone from the repository's content store.
     pub fn for_repo(repo: &Repo) -> Checkout {
         Checkout {
@@ -436,6 +472,7 @@ impl Checkout {
             blobs: blobs.clone(),
             donor: self.donor.clone(),
             stats: CloneStats::default(),
+            placed: self.placed.clone(),
             dirs: Default::default(),
         });
         let mut work = futures::stream::FuturesUnordered::new();
@@ -511,6 +548,7 @@ impl Checkout {
                         set_mtime(&root.join(&e.path), Some(t))?;
                     }
                 }
+                place(&self.placed, root, &e.path)?;
                 self.stats.add(false, e.size);
             }
         }
@@ -535,6 +573,7 @@ struct Sink {
     blobs: Blobs,
     donor: Option<PathBuf>,
     stats: CloneStats,
+    placed: Placed,
     /// Directories already made (and checked for files in the way) by this run.
     dirs: std::sync::Mutex<HashSet<PathBuf>>,
 }
@@ -569,7 +608,8 @@ impl Sink {
         let full = self.path_for(e)?;
         self.blobs.checkout(&e.hash, &full, &self.stats)?;
         set_mode(&full, e.kind)?;
-        set_mtime(&full, donor_mtime(self.donor.as_deref(), e))
+        set_mtime(&full, donor_mtime(self.donor.as_deref(), e))?;
+        place(&self.placed, &self.root, &e.path)
     }
 
     /// Write freshly fetched content to the path of `e` and make the blob cache share its
@@ -594,6 +634,7 @@ impl Sink {
         if let Some(t) = donor_mtime(self.donor.as_deref(), e) {
             set_mtime(&full, Some(t))?;
         }
+        place(&self.placed, &self.root, &e.path)?;
         self.stats.add(false, e.size);
         self.blobs.store_clone(&e.hash, &full, data)
     }
@@ -846,9 +887,7 @@ impl Worktree {
             stayed: None,
         };
         let mut cache = HashMap::new();
-        for e in &entries {
-            wt.cache_stat(&mut cache, &e.path, e.kind, e.hash);
-        }
+        co.record(&mut cache, &entries);
         wt.save_statcache(&cache)?;
         Ok(wt)
     }
@@ -893,28 +932,6 @@ impl Worktree {
         std::fs::rename(&tmp, p)?;
         let _ = std::fs::remove_file(dot(&self.root).join("statcache.json")); // the old format
         Ok(())
-    }
-
-    fn cache_stat(
-        &self,
-        cache: &mut HashMap<String, StatEntry>,
-        path: &str,
-        kind: Kind,
-        hash: Hash,
-    ) {
-        if let Ok(md) = std::fs::symlink_metadata(self.root.join(path)) {
-            cache.insert(
-                path.to_string(),
-                StatEntry {
-                    mtime: md.mtime(),
-                    mtime_ns: md.mtime_nsec(),
-                    size: md.size(),
-                    ino: md.ino(),
-                    kind: kind.into(),
-                    hash,
-                },
-            );
-        }
     }
 
     pub async fn base_entries(&self) -> Result<BTreeMap<String, Entry>> {
@@ -990,6 +1007,9 @@ impl Worktree {
         let cache_written = std::fs::metadata(self.statcache_path())
             .map(|m| m.mtime())
             .unwrap_or(0);
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
         let mut out = BTreeMap::new();
         let mut dirty = false;
         for (p, md) in self.disk_paths(tracked)? {
@@ -1036,8 +1056,14 @@ impl Worktree {
                     hash,
                 },
             );
-            self.cache_stat(&mut cache, &p, kind, hash);
-            dirty = true;
+            // Written as the scan began: it can change again within the same tick of its mtime,
+            // and a slow scan would make the cache look newer than that.
+            if md.mtime() < started {
+                cache.insert(p, StatEntry::new(&md, kind, hash));
+                dirty = true;
+            } else if cache.remove(&p).is_some() {
+                dirty = true;
+            }
         }
         if dirty {
             cache.retain(|k, _| out.contains_key(k));
@@ -1458,12 +1484,9 @@ impl Worktree {
             remove_disk(&self.root, &c.path)?;
             cache.remove(&c.path);
         }
-        Checkout::for_repo(&self.repo)
-            .materialize(&self.repo, &self.root, &writes)
-            .await?;
-        for e in &writes {
-            self.cache_stat(&mut cache, &e.path, e.kind, e.hash);
-        }
+        let co = Checkout::for_repo(&self.repo);
+        co.materialize(&self.repo, &self.root, &writes).await?;
+        co.record(&mut cache, &writes);
         self.save_statcache(&cache)
     }
 
