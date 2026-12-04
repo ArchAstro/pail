@@ -382,11 +382,17 @@ pub fn write_disk(root: &Path, path: &str, kind: Kind, data: &[u8]) -> Result<()
             std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), &full)?;
         }
         Kind::File | Kind::Exec => {
-            std::fs::write(&full, data)?;
+            std::fs::write(&full, data).map_err(|e| cut_short(&full, e))?;
             set_mode(&full, kind)?;
         }
     }
     Ok(())
+}
+
+/// Remove a file that could not be written whole: the next sync would take it for the user's.
+fn cut_short(full: &Path, e: std::io::Error) -> anyhow::Error {
+    let _ = std::fs::remove_file(full);
+    anyhow::Error::from(e).context(format!("writing {}", full.display()))
 }
 
 /// Remove a file and any directories it leaves empty. A path that isn't there, is a directory
@@ -644,7 +650,7 @@ impl Sink {
             .mode(mode)
             .open(&full)
             .with_context(|| format!("creating {}", full.display()))?;
-        f.write_all(data)?;
+        f.write_all(data).map_err(|e| cut_short(&full, e))?;
         drop(f);
         // The umask may have narrowed the mode; a checkout always has exactly 0644 / 0755.
         if std::fs::metadata(&full)?.permissions().mode() & 0o777 != mode {
