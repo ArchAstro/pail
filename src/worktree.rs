@@ -217,6 +217,41 @@ pub fn read_disk(path: &Path) -> Result<Option<(Kind, Vec<u8>)>> {
     Ok(Some((kind, std::fs::read(path)?)))
 }
 
+/// The lstat of `rel` under `root`, None if it isn't there. A path that leads through a symlink
+/// or a file is not there: it names something outside the working copy, or nothing.
+fn lstat_in(root: &Path, rel: &str) -> Result<Option<std::fs::Metadata>> {
+    let mut p = root.to_path_buf();
+    let mut segs = rel.split('/').peekable();
+    while let Some(seg) = segs.next() {
+        p.push(seg);
+        let md = match std::fs::symlink_metadata(&p) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", p.display())),
+        };
+        if segs.peek().is_none() {
+            return Ok(Some(md));
+        }
+        if !md.is_dir() {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+/// The directories above `path`, outermost first.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(i, _)| &path[..i])
+}
+
+/// The paths in `map` under the directory `dir`.
+fn under<'a, V>(map: &'a BTreeMap<String, V>, dir: &str) -> impl Iterator<Item = &'a String> {
+    let prefix = format!("{dir}/");
+    map.range(prefix.clone()..)
+        .map(|(k, _)| k)
+        .take_while(move |k| k.starts_with(&prefix))
+}
+
 /// Make way for a new file at `path`: create parent directories (removing files that sit where
 /// a directory must go) and remove whatever is at the path itself.
 fn prepare_path(root: &Path, path: &str) -> Result<PathBuf> {
@@ -246,6 +281,24 @@ fn prepare_path(root: &Path, path: &str) -> Result<PathBuf> {
         }
     }
     Ok(full)
+}
+
+/// Every file (anything but a directory) under the directory `dir`, ignored or not.
+fn files_under(root: &Path, dir: &str) -> Result<Vec<String>> {
+    let mut out = vec![];
+    let mut stack = vec![dir.to_string()];
+    while let Some(d) = stack.pop() {
+        for ent in std::fs::read_dir(root.join(&d)).with_context(|| format!("reading {d}"))? {
+            let ent = ent?;
+            let rel = format!("{d}/{}", ent.file_name().to_string_lossy());
+            if ent.file_type()?.is_dir() {
+                stack.push(rel);
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn set_mode(full: &Path, kind: Kind) -> Result<()> {
@@ -1354,6 +1407,90 @@ impl Worktree {
         self.save_statcache(&cache)
     }
 
+    /// Whether the disk holds `path` as `want` has it (None: not at all).
+    fn disk_is(&self, path: &str, want: Option<&Entry>) -> Result<bool> {
+        let there = lstat_in(&self.root, path)?.is_some_and(|md| !md.is_dir());
+        let Some(want) = want else { return Ok(!there) };
+        Ok(there
+            && read_disk(&self.root.join(path))?
+                .is_some_and(|(kind, data)| kind == want.kind && Hash::of(&data) == want.hash))
+    }
+
+    /// Paths whose local content applying `changes` would destroy: staged or edited files the
+    /// changes touch, and untracked files (ignored ones too) where they put something. A path
+    /// that is already as the changes leave it is not in the way, so a sync that died half-way
+    /// is finished by the next one.
+    fn in_the_way(&self, st: &Status, changes: &[Change]) -> Result<Vec<String>> {
+        let unstaged: HashSet<&str> = st.unstaged.iter().map(|(p, _)| p.as_str()).collect();
+        let touched: HashSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        // Tracked, unedited files that go: what replaces them is free to.
+        let going: HashSet<&str> = changes
+            .iter()
+            .filter(|c| c.new.is_none())
+            .map(|c| c.path.as_str())
+            .filter(|p| !unstaged.contains(p) && !self.stage.contains_key(*p))
+            .collect();
+        let mut out = BTreeSet::new();
+        for c in changes {
+            let p = c.path.as_str();
+            let staged = self.stage.get(p);
+            let staged_same = staged.is_none_or(|s| match (s, &c.new) {
+                (Staged::Del, None) => true,
+                (Staged::Put { kind, hash, .. }, Some(e)) => {
+                    Kind::from(*kind) == e.kind && *hash == e.hash
+                }
+                _ => false,
+            });
+            if !staged_same {
+                out.insert(p.to_string());
+                continue;
+            }
+            if staged.is_some() || unstaged.contains(p) {
+                if !self.disk_is(p, c.new.as_ref())? {
+                    out.insert(p.to_string());
+                }
+                continue;
+            }
+            let (Some(new), None) = (&c.new, &c.old) else {
+                continue;
+            };
+            // A new path. Files staged where its directories go, or under it, can't coexist.
+            let puts = |q: &str| {
+                !touched.contains(q) && matches!(self.stage.get(q), Some(Staged::Put { .. }))
+            };
+            out.extend(ancestors(p).filter(|a| puts(a)).map(str::to_string));
+            out.extend(under(&self.stage, p).filter(|q| puts(q)).cloned());
+            for a in ancestors(p) {
+                match lstat_in(&self.root, a)? {
+                    Some(md) if md.is_dir() => {}
+                    Some(_) if !going.contains(a) => {
+                        out.insert(a.to_string());
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            match lstat_in(&self.root, p)? {
+                None => {}
+                Some(md) if md.is_dir() => {
+                    for f in files_under(&self.root, p)? {
+                        if !going.contains(f.as_str()) {
+                            out.insert(f);
+                        }
+                    }
+                }
+                // On a case-insensitive disk a case-only rename finds the old file here.
+                Some(_) if going.iter().any(|g| g.to_lowercase() == p.to_lowercase()) => {}
+                Some(_) => {
+                    if !self.disk_is(p, Some(new))? {
+                        out.insert(p.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// Switch the working copy to another branch. Requires a clean working copy.
     pub async fn switch(&mut self, branch: &str) -> Result<usize> {
         let r = self
@@ -1371,13 +1508,27 @@ impl Worktree {
             return Ok(0);
         }
         let st = self.status().await?;
-        if !st.is_clean() {
-            bail!("working copy has changes; commit them or `pail restore` first");
-        }
         let target = r.0.commit;
         let from = self.repo.root_of(self.head.base).await?;
         let to = self.repo.root_of(Some(target)).await?;
         let changes = self.repo.diff(from, to).await?;
+        let blocked = self.in_the_way(&st, &changes)?;
+        // Edits the branch has already are what an interrupted switch to it left.
+        let touched: HashSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        if !st.staged.is_empty()
+            || st
+                .unstaged
+                .iter()
+                .any(|(p, _)| !touched.contains(p.as_str()) || blocked.contains(p))
+        {
+            bail!("working copy has changes; commit them or `pail restore` first");
+        }
+        if !blocked.is_empty() {
+            bail!(
+                "switch would overwrite untracked files (move them away first): {}",
+                blocked.join(", ")
+            );
+        }
         self.apply_changes(&changes).await?;
         let prev = self.head.base;
         self.head = Head::at(branch, Some(r), None);
@@ -1441,20 +1592,10 @@ impl Worktree {
             return Ok(0);
         }
         let st = self.status().await?;
-        let local: BTreeSet<&str> = st
-            .staged
-            .iter()
-            .chain(st.unstaged.iter())
-            .map(|(p, _)| p.as_str())
-            .collect();
         let from = self.repo.root_of(self.head.base).await?;
         let to = self.repo.root_of(Some(head)).await?;
         let changes = self.repo.diff(from, to).await?;
-        let clash: Vec<&str> = changes
-            .iter()
-            .map(|c| c.path.as_str())
-            .filter(|p| local.contains(p))
-            .collect();
+        let clash = self.in_the_way(&st, &changes)?;
         if !clash.is_empty() {
             bail!(
                 "sync would overwrite local changes in: {}",
@@ -1470,6 +1611,14 @@ impl Worktree {
         });
         self.head.lineage = r.0.lineage;
         self.save_head()?;
+        // What was staged exactly as the new base has it is no change any more.
+        let staged = self.stage.len();
+        for c in &changes {
+            self.stage.remove(&c.path);
+        }
+        if self.stage.len() != staged {
+            self.save_stage()?;
+        }
         self.set_orig_head(old)?;
         self.hooks()
             .notify("post-sync", &[&hooks::id(old), &head.hex()], None);
