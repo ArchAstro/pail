@@ -369,6 +369,13 @@ impl<'r> Edit<'r> {
             bail!("write: edit is at {:?}", self.phase);
         };
         let mut doc = if DraftDoc::is_none(seen) {
+            // As for a new branch (`validate_new_branch`).
+            anyhow::ensure!(
+                !self.draft.id.contains(".tmp"),
+                "invalid id for a new draft {:?}: older pail versions take names with '.tmp' \
+                 for temporary files and would delete its files",
+                self.draft.id
+            );
             DraftDoc {
                 nonce: hex::encode(rand::random::<[u8; 12]>()),
                 rev: seen.as_ref().map_or(0, |(d, _)| d.rev),

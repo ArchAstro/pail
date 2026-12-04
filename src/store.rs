@@ -578,10 +578,37 @@ impl Store {
                 modified: m.last_modified.timestamp(),
                 version: version_token(&m),
             })
-            .filter(|o| !o.key.starts_with(".lock") && !o.key.contains(".tmp"))
+            .filter(|o| match &self.local_root {
+                Some(root) => !is_local_only(root, &o.key),
+                None => true,
+            })
             .collect();
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+}
+
+/// Files of a `file://` store that are not objects: its lock, and the temporary files of
+/// clients that name them `<name>.tmp<pid>` (pail up to 0.1.1) or `<name>.tmp<pid>-<random>`
+/// (the Go library). `local_cas` writes `<name>#0`, which is in no key and which
+/// `object_store` leaves out. A branch or draft may have a name like the first ones too, and
+/// hiding it would hide a root from gc, so a file so named is an object if it holds a whole
+/// document: at worst a write that died before its rename is one more root.
+fn is_local_only(root: &FsPath, key: &str) -> bool {
+    if key == ".lock" {
+        return true;
+    }
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let temp = name.rsplit_once(".tmp").is_some_and(|(_, id)| {
+        let (pid, random) = id.split_once('-').unwrap_or((id, ""));
+        !pid.is_empty()
+            && pid.bytes().all(|b| b.is_ascii_digit())
+            && random.bytes().all(|b| b.is_ascii_alphanumeric())
+    });
+    temp && match std::fs::read(root.join(key)) {
+        Ok(b) => serde_json::from_slice::<serde::de::IgnoredAny>(&b).is_err(),
+        // Renamed since it was listed; or not readable, which is for its reader to say.
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -617,7 +644,10 @@ fn local_cas(root: &FsPath, key: &str, data: &[u8], expected: Option<&Version>) 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    // Beside the object, under a name that is never listed (`#` is in no key). The lock is
+    // held, so no one else writes it.
+    let mut tmp = path.clone().into_os_string();
+    tmp.push("#0");
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, &path)?;
     Ok(Cas::Ok(local_version(data)))

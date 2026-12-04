@@ -1,0 +1,428 @@
+//! What keeps a bucket whole when names, replies, clocks, caches and stored bytes are not what
+//! pail expects: each test is a way the branch, or what it reaches, was lost.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
+};
+use pail::gc::{GcOptions, GcReport, gc_with};
+use pail::hash::Hash;
+use pail::lease::Lease;
+use pail::manifest::{Entry, Kind, Loc, Page, encode_page};
+use pail::repo::{
+    CommitFields, CommitOptions, CommitRequest, ConflictError, Delta, FileInput, Repo,
+};
+use pail::store::Store;
+
+fn bucket() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", dir.path().join("bucket").display());
+    (dir, url)
+}
+
+fn client(url: &str) -> Repo {
+    Repo::with_store(Store::open(url).unwrap(), None)
+}
+
+fn fields(msg: &str) -> CommitFields {
+    CommitFields {
+        author: "T <t@example.com>".into(),
+        author_date: "0 +0000".into(),
+        committer: "T <t@example.com>".into(),
+        committer_date: "0 +0000".into(),
+        message: msg.into(),
+        meta: BTreeMap::new(),
+    }
+}
+
+fn req(branch: &str, base: Option<Hash>, delta: Delta, msg: &str) -> CommitRequest {
+    let f = fields(msg);
+    CommitRequest {
+        branch: branch.into(),
+        base,
+        delta,
+        author: f.author,
+        author_date: f.author_date,
+        committer: f.committer,
+        committer_date: f.committer_date,
+        message: f.message,
+        meta: f.meta,
+    }
+}
+
+/// Content big enough to live in a pack.
+fn big(s: &str) -> String {
+    format!("{s} {}", "x".repeat(200))
+}
+
+async fn put(repo: &Repo, files: &[(&str, &str)]) -> Delta {
+    let inputs: Vec<FileInput> = files
+        .iter()
+        .map(|(p, c)| FileInput {
+            path: p.to_string(),
+            kind: Kind::File,
+            data: Bytes::from(c.to_string()),
+        })
+        .collect();
+    repo.write_files(&inputs, &HashMap::new())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.path.clone(), Some(e)))
+        .collect()
+}
+
+async fn commit(repo: &Repo, branch: &str, base: Option<Hash>, files: &[(&str, &str)]) -> Hash {
+    let d = put(repo, files).await;
+    repo.commit(req(branch, base, d, "c")).await.unwrap().commit
+}
+
+/// gc with every object past its grace period.
+async fn collect(repo: &Repo) -> anyhow::Result<GcReport> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    gc_with(
+        repo,
+        &GcOptions {
+            grace_secs: 1,
+            dry_run: false,
+            wait: Duration::ZERO,
+            now: Some(now + 1000),
+        },
+    )
+    .await
+}
+
+/// Every file at `branch`'s head and in its history, read back from the store alone.
+async fn read_back(store: &Store, branch: &str) -> anyhow::Result<Vec<String>> {
+    let repo = Repo::with_store(store.clone(), None);
+    let (tip, _) = repo
+        .read_ref(branch)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no branch {branch}"))?;
+    let mut paths = vec![];
+    for (i, (_, c)) in repo.log(tip, usize::MAX).await?.into_iter().enumerate() {
+        let entries = repo.entries(c.root).await?;
+        repo.read_files(&entries).await?;
+        if i == 0 {
+            paths = entries.into_iter().map(|e| e.path).collect();
+        }
+    }
+    Ok(paths)
+}
+
+// ---------- a bucket that misbehaves ----------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Pass,
+    /// Do the write, then answer that its condition failed: what a client sees when the
+    /// cloud SDK retries a conditional write whose first reply was a 5xx.
+    DoneButRefused,
+    /// Answer "not found" instead.
+    NotFound,
+    /// Answer "forbidden" instead.
+    Forbidden,
+    /// Never answer a put.
+    Hang,
+}
+
+type Rule = Box<dyn Fn(&str, &str) -> Act + Send + Sync>;
+
+/// An in-memory bucket whose answers `rule(op, key)` picks; ops are `put`, `cas` (a
+/// conditional put), `get`, `list`, `delete`.
+struct Faulty {
+    inner: Arc<InMemory>,
+    rule: Rule,
+}
+
+impl std::fmt::Debug for Faulty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Faulty")
+    }
+}
+impl std::fmt::Display for Faulty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Faulty")
+    }
+}
+
+fn refused(act: Act, key: &str) -> Option<object_store::Error> {
+    let path = key.to_string();
+    let source = "a fault".into();
+    match act {
+        Act::Pass | Act::Hang => None,
+        Act::DoneButRefused => Some(object_store::Error::Precondition { path, source }),
+        Act::NotFound => Some(object_store::Error::NotFound { path, source }),
+        Act::Forbidden => Some(object_store::Error::PermissionDenied { path, source }),
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Faulty {
+    async fn put_opts(
+        &self,
+        at: &Path,
+        data: PutPayload,
+        opts: PutOptions,
+    ) -> StoreResult<PutResult> {
+        let act = match opts.mode {
+            PutMode::Overwrite => (self.rule)("put", at.as_ref()),
+            _ => (self.rule)("cas", at.as_ref()),
+        };
+        if act == Act::Hang {
+            std::future::pending::<()>().await;
+        }
+        if act == Act::DoneButRefused {
+            self.inner.put_opts(at, data, opts).await?;
+            return Err(refused(act, at.as_ref()).unwrap());
+        }
+        match refused(act, at.as_ref()) {
+            Some(e) => Err(e),
+            None => self.inner.put_opts(at, data, opts).await,
+        }
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &Path,
+        o: PutMultipartOptions,
+    ) -> StoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(at, o).await
+    }
+    async fn get_opts(&self, at: &Path, o: GetOptions) -> StoreResult<GetResult> {
+        match refused((self.rule)("get", at.as_ref()), at.as_ref()) {
+            Some(e) => Err(e),
+            None => self.inner.get_opts(at, o).await,
+        }
+    }
+    fn delete_stream(
+        &self,
+        ps: BoxStream<'static, StoreResult<Path>>,
+    ) -> BoxStream<'static, StoreResult<Path>> {
+        let inner = self.inner.clone();
+        // The rule is asked when the request is made: each delete is a stream of one.
+        let act = (self.rule)("delete", "");
+        ps.then(move |p| {
+            let inner = inner.clone();
+            async move {
+                let p = p?;
+                match refused(act, p.as_ref()) {
+                    Some(e) => Err(e),
+                    None => {
+                        let one = futures::stream::once(async { Ok(p) }).boxed();
+                        inner.delete_stream(one).next().await.unwrap()
+                    }
+                }
+            }
+        })
+        .boxed()
+    }
+    fn list(&self, p: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        let key = p.map(|p| p.to_string()).unwrap_or_default();
+        match refused((self.rule)("list", &key), &key) {
+            Some(e) => futures::stream::once(async { Err(e) }).boxed(),
+            None => self.inner.list(p),
+        }
+    }
+    async fn list_with_delimiter(&self, p: Option<&Path>) -> StoreResult<ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(&self, a: &Path, b: &Path, o: CopyOptions) -> StoreResult<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+fn faulty(
+    inner: &Arc<InMemory>,
+    rule: impl Fn(&str, &str) -> Act + Send + Sync + 'static,
+) -> Store {
+    Store::from_object_store(
+        "memory://faulty",
+        Arc::new(Faulty {
+            inner: inner.clone(),
+            rule: Box::new(rule),
+        }),
+    )
+}
+
+// ---------- names ----------
+
+/// Give `from` another name, as an older pail could have made it.
+async fn rename(repo: &Repo, from: &str, to: &str) {
+    let b = repo.store.get(from).await.unwrap();
+    repo.store.put(to, b).await.unwrap();
+    repo.store.delete(from).await.unwrap();
+}
+
+/// gc marks from every branch, whatever a valid branch name looks like. A name with `.tmp` in
+/// it was taken for a temporary file, and one that starts with `refs/` lost that part, so
+/// neither was a root: gc deleted their commits and files.
+#[tokio::test]
+async fn gc_keeps_branches_with_awkward_names() {
+    for name in [
+        "site.tmpl",
+        "fix.tmp",
+        "fix.tmp12",
+        "fix.tmp12-x1",
+        "refs/topic",
+        "refs/refs/x",
+        "a.tmp/b",
+    ] {
+        let (_d, url) = bucket();
+        let repo = client(&url);
+        commit(&repo, "main", None, &[("seed", &big("seed"))]).await;
+        let c = commit(&repo, "plain", None, &[("mine", &big(name))]).await;
+        rename(&repo, "refs/plain", &format!("refs/{name}")).await;
+        let listed: Vec<String> = repo
+            .list_refs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert!(listed.contains(&name.to_string()), "{name}: {listed:?}");
+        collect(&client(&url)).await.unwrap();
+        read_back(&repo.store, name)
+            .await
+            .unwrap_or_else(|e| panic!("{name} was collected: {e:#}"));
+        commit(&repo, name, Some(c), &[("more", "m")]).await;
+    }
+}
+
+/// So are drafts, whatever their id.
+#[tokio::test]
+async fn gc_keeps_drafts_with_awkward_names() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    commit(&repo, "main", None, &[("seed", "s")]).await;
+    let draft = pail::draft::Draft::new(&repo, "main", "page").unwrap();
+    let data = big("unpublished");
+    draft
+        .edit(vec![pail::draft::file("a", data.clone())], vec![])
+        .await
+        .unwrap();
+    rename(&repo, "drafts/main/page", "drafts/main/page.tmpl").await;
+    collect(&client(&url)).await.unwrap();
+    let reader = client(&url);
+    let draft = pail::draft::Draft::new(&reader, "main", "page.tmpl").unwrap();
+    let doc = draft.load().await.unwrap().unwrap().0;
+    let got = draft.read_file(&doc, "a").await.unwrap().unwrap();
+    assert_eq!(got, data.as_bytes());
+    let more = vec![pail::draft::file("b", "b")];
+    draft.edit(more, vec![]).await.expect("it can be edited");
+}
+
+/// No new branch or draft gets a name that the gc of an older pail does not see.
+#[tokio::test]
+async fn names_older_versions_collect_are_not_given() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    let c = commit(&repo, "main", None, &[("a", "a")]).await;
+    for name in ["site.tmpl", "a.tmp/b", "refs/topic"] {
+        repo.create_branch(name, c).await.expect_err(name);
+        let d = put(&repo, &[("a", "a")]).await;
+        repo.commit(req(name, None, d, "a")).await.expect_err(name);
+        assert!(repo.read_ref(name).await.unwrap().is_none());
+    }
+    let draft = pail::draft::Draft::new(&repo, "main", "a.tmpl").unwrap();
+    let files = vec![pail::draft::file("b", "b")];
+    draft.edit(files, vec![]).await.expect_err("a.tmpl");
+}
+
+/// What a writer that died half-way through a `file://` ref write leaves is not a branch.
+#[tokio::test]
+async fn leftover_temporary_files_are_not_branches() {
+    let (d, url) = bucket();
+    let repo = client(&url);
+    commit(&repo, "main", None, &[("a", "a")]).await;
+    let refs = d.path().join("bucket/refs");
+    for left in ["main.tmp41", "main.tmp41-k2j9", "main#0"] {
+        std::fs::write(refs.join(left), "{\"comm").unwrap();
+    }
+    let names: Vec<String> = repo
+        .list_refs()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(names, ["main"]);
+    collect(&repo).await.unwrap();
+}
+
+// ---------- gc's reads ----------
+
+// ---------- leases and clocks ----------
+
+/// A clock whose wall time is off, and whose monotonic time a test can move.
+struct TestClock {
+    wall_off: i64,
+    passed: AtomicI64,
+}
+
+impl TestClock {
+    fn new(wall_off: i64) -> Arc<TestClock> {
+        Arc::new(TestClock {
+            wall_off,
+            passed: AtomicI64::new(0),
+        })
+    }
+}
+
+impl pail::clock::Clock for TestClock {
+    fn instant(&self) -> Duration {
+        Duration::from_secs(self.passed.load(Ordering::SeqCst) as u64)
+    }
+    fn unix_secs(&self) -> i64 {
+        pail::clock::system().unix_secs() + self.wall_off + self.passed.load(Ordering::SeqCst)
+    }
+    fn sleep(&self, _: Duration) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+// ---------- replies ----------
+
+/// Refuses the first swap of `refs/main` made while armed, though it was done.
+fn refusing_once(mem: &Arc<InMemory>) -> (Store, Arc<AtomicBool>) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let a = armed.clone();
+    let store = faulty(mem, move |op, key| {
+        if op == "cas" && key == "refs/main" && a.swap(false, Ordering::SeqCst) {
+            Act::DoneButRefused
+        } else {
+            Act::Pass
+        }
+    });
+    (store, armed)
+}
+
+// ---------- local copies ----------
+
+// ---------- trees ----------
+
+// ---------- what a ref may point at ----------
+
+// ---------- decoders ----------
+
+fn entry(path: &str, loc: Loc) -> Entry {
+    Entry {
+        path: path.into(),
+        kind: Kind::File,
+        size: 1,
+        hash: Hash::of(b"x"),
+        loc,
+    }
+}
