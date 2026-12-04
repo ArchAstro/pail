@@ -3138,3 +3138,26 @@ fn an_unreadable_directory_is_not_a_deletion() {
     assert_eq!(pail(&a, &["diff", "--staged"]), "");
     assert_eq!(pail(&t, &["--store", &store, "ls", "-r"]), "d/x\n");
 }
+
+/// Adding only `d/x` after the file `d` became a directory must not publish both.
+#[test]
+fn a_file_turned_directory_replaces_it_in_the_stage() {
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    write(&a.join("d"), "file");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "file"]);
+    std::fs::remove_file(a.join("d")).unwrap();
+    write(&a.join("d/x"), "in a dir");
+    pail(&a, &["add", "d/x"]);
+    pail(&a, &["commit", "-m", "dir"]);
+    assert_eq!(pail(&t, &["--store", &store, "ls", "-r"]), "d/x\n");
+    // And back.
+    std::fs::remove_dir_all(a.join("d")).unwrap();
+    write(&a.join("d"), "file");
+    pail(&a, &["add", "d"]);
+    pail(&a, &["commit", "-m", "file again"]);
+    assert_eq!(pail(&t, &["--store", &store, "ls", "-r"]), "d\n");
+    pail(&t, &["clone", &store, "fresh"]);
+    assert_eq!(read(&t.join("fresh/d")), "file");
+}
