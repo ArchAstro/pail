@@ -1059,6 +1059,10 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let ctx = Ctx::open(cli.store, cli.repo, ids).await?;
             let repo = &ctx.repo;
+            let deletes: Vec<String> = deletes
+                .iter()
+                .map(|d| d.trim_matches('/').to_string())
+                .collect();
             let base = repo.read_ref(&branch).await?.map(|(h, _)| h);
             let mut inputs = vec![];
             for f in &files {
@@ -1082,6 +1086,7 @@ async fn run(cli: Cli) -> Result<()> {
             if inputs.is_empty() && deletes.is_empty() {
                 bail!("nothing to put: pass --file PATH=SRC or --delete PATH");
             }
+            check_put(repo, base, &inputs, &deletes).await?;
             // path -> the blob id the caller read (None: absent). Checked against the tip read
             // above; `commit` then fails (exit 4) if anyone changed these paths since, so the
             // check holds at the swap.
@@ -1092,7 +1097,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .with_context(|| format!("--expect wants PATH=ID or PATH=absent, got {e}"))?;
                 let path = path.trim_matches('/').to_string();
                 if !inputs.iter().any(|i| i.path == path)
-                    && !deletes.iter().any(|d| d.trim_matches('/') == path)
+                    && !deletes.contains(&path)
                 {
                     bail!("--expect {path}: not a --file or --delete path");
                 }
@@ -1143,7 +1148,7 @@ async fn run(cli: Cli) -> Result<()> {
                 delta.insert(e.path.clone(), Some(e));
             }
             for d in deletes {
-                delta.insert(d.trim_matches('/').to_string(), None);
+                delta.insert(d, None);
             }
             let who = ctx.config.identity("author")?;
             let date = now_date();
@@ -2534,6 +2539,54 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?;
             use std::io::Write;
             std::io::stdout().write_all(&data)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fail unless what `put` is asked for makes a tree that can be checked out: each path safe,
+/// named once, and no file where another file needs a directory.
+async fn check_put(
+    repo: &Repo,
+    base: Option<Hash>,
+    inputs: &[pail::repo::FileInput],
+    deletes: &[String],
+) -> Result<()> {
+    let mut named = std::collections::BTreeSet::new();
+    for i in inputs {
+        pail::local::check_path(&i.path)?;
+        if !named.insert(i.path.as_str()) {
+            bail!("{} is given twice", i.path);
+        }
+    }
+    for d in deletes {
+        if named.contains(d.as_str()) {
+            bail!("{d} is both a --file and a --delete");
+        }
+    }
+    let root = repo.root_of(base).await?;
+    let snap = match base {
+        Some(b) => Some(pail::snapshot::Snapshot::open(repo, b).await?),
+        None => None,
+    };
+    for i in inputs {
+        for (at, _) in i.path.match_indices('/') {
+            let dir = &i.path[..at];
+            if named.contains(dir)
+                || (!deletes.iter().any(|d| d == dir)
+                    && repo.get_entry(root, dir).await?.is_some())
+            {
+                bail!("{dir} is a file, so {} can't be one under it", i.path);
+            }
+        }
+        if let Some(snap) = &snap
+            && let Some(f) = snap
+                .walk(&i.path)
+                .await?
+                .into_iter()
+                .find(|e| e.path != i.path && !deletes.contains(&e.path))
+        {
+            bail!("{} is a directory (it holds {})", i.path, f.path);
         }
     }
     Ok(())

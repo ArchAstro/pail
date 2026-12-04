@@ -3161,3 +3161,155 @@ fn a_file_turned_directory_replaces_it_in_the_stage() {
     pail(&t, &["clone", &store, "fresh"]);
     assert_eq!(read(&t.join("fresh/d")), "file");
 }
+
+/// Commit `files` to main as a hostile writer of the bucket would: object by object, with none
+/// of the library's checks.
+fn plant(store: &str, files: &[(&str, pail::manifest::Kind, &str)], deletes: &[&str]) {
+    use pail::repo::{FileInput, Repo};
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let repo = Repo::remote(store).unwrap();
+        let inputs: Vec<FileInput> = files
+            .iter()
+            .map(|(p, kind, data)| FileInput {
+                path: p.to_string(),
+                kind: *kind,
+                data: data.as_bytes().to_vec().into(),
+            })
+            .collect();
+        let entries = repo.write_files(&inputs, &Default::default()).await.unwrap();
+        let mut delta: pail::repo::Delta = entries
+            .into_iter()
+            .map(|e| (e.path.clone(), Some(e)))
+            .collect();
+        delta.extend(deletes.iter().map(|d| (d.to_string(), None)));
+        let (head, version) = repo.read_ref_value("main").await.unwrap().unwrap();
+        let root = repo.root_of(Some(head.commit)).await.unwrap();
+        let tree = repo.apply_delta(root, &delta).await.unwrap();
+        for p in &tree.pages {
+            let key = pail::objects::page_key(&p.hash);
+            repo.store.put_new(&key, p.data.clone()).await.unwrap();
+        }
+        let who = "Mallory <m@example.com>".to_string();
+        let date = "1700000000 +0000".to_string();
+        let parent = repo.commit_obj(&head.commit).await.unwrap();
+        let (hash, data) = pail::objects::Commit {
+            parent: Some(head.commit),
+            root: tree.root,
+            generation: parent.generation + 1,
+            files: tree.files,
+            bytes: tree.bytes,
+            author: who.clone(),
+            author_date: date.clone(),
+            committer: who,
+            committer_date: date,
+            message: "innocent".into(),
+            meta: Default::default(),
+            changes: None,
+        }
+        .encode();
+        let key = pail::objects::commit_key(&hash);
+        repo.store.put_new(&key, data).await.unwrap();
+        let next = pail::objects::RefValue {
+            commit: hash,
+            root: Some(tree.root),
+            generation: Some(parent.generation + 1),
+            ..head
+        };
+        let next = serde_json::to_vec(&next).unwrap().into();
+        let swap = repo.store.cas("refs/main", next, Some(&version)).await;
+        assert!(matches!(swap.unwrap(), pail::store::Cas::Ok(_)));
+    });
+}
+
+#[test]
+fn a_hostile_tree_cannot_leave_the_working_copy() {
+    use pail::manifest::Kind::{Exec, File, Symlink};
+    let big = "x".repeat(5000); // stored in a pack, so it takes the other checkout path
+    let absolute = std::env::temp_dir().join(format!("pail-evil-{}", std::process::id()));
+    let absolute = absolute.to_str().unwrap();
+    for path in [
+        "../evil",
+        "d/../../evil",
+        absolute,
+        ".pail/hooks/post-checkout",
+        ".PAIL/config",
+        "sub/.pail/HEAD.json",
+        ".git/hooks/pre-commit",
+    ] {
+        for body in ["small", big.as_str()] {
+            let (_tmp, t) = temp();
+            let (store, a, _) = pair(&t);
+            write(&a.join("ok"), "ok");
+            pail(&a, &["switch", "-c", "good"]);
+            plant(&store, &[(path, Exec, body)], &[]);
+            for args in [
+                vec!["clone", store.as_str(), "fresh"],
+                vec!["clone", store.as_str(), "deep/fresh"],
+            ] {
+                let err = pail_fails(&t, &args);
+                assert!(err.contains("unsafe path"), "{path}: {err}");
+            }
+            let err = pail_fails(&t.join("b"), &["sync"]);
+            assert!(err.contains("unsafe path"), "{path}: {err}");
+            let err = pail_fails(&a, &["switch", "main"]);
+            assert!(err.contains("unsafe path"), "{path}: {err}");
+            let err = pail_fails(&a, &["worktree", "add", "../wt", "--branch", "main"]);
+            assert!(err.contains("unsafe path"), "{path}: {err}");
+            assert!(!t.join("evil").exists() && !Path::new(absolute).exists());
+            assert!(!a.join(".pail/hooks/post-checkout").exists());
+        }
+    }
+
+    // A symlink, and a file through it.
+    let (_tmp, t) = temp();
+    let (store, _, b) = pair(&t);
+    write(&t.join("outside/keep"), "keep");
+    let out = t.join("outside");
+    let out = out.to_str().unwrap();
+    plant(&store, &[("d", Symlink, out), ("d/x", File, &big)], &[]);
+    let _ = cmd(&t, &["clone", &store, "fresh"]).output().unwrap();
+    let _ = cmd(&b, &["sync"]).output().unwrap();
+    plant(&store, &[("d", Symlink, out), ("d/keep", File, "keep")], &[]);
+    let _ = cmd(&b, &["sync"]).output().unwrap();
+    plant(&store, &[("d/new", File, &big)], &["d/keep", "d/x"]);
+    let _ = cmd(&b, &["sync"]).output().unwrap();
+    let left: Vec<_> = std::fs::read_dir(out).unwrap().flatten().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(read(&t.join("outside/keep")), "keep");
+}
+
+#[test]
+fn put_refuses_trees_nobody_can_check_out() {
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    write(&t.join("src"), "x");
+    let put = |files: &[&str], deletes: &[&str]| {
+        let mut args = vec!["--store", store.as_str(), "put", "main", "-m", "put"];
+        files.iter().for_each(|f| args.extend(["--file", f]));
+        deletes.iter().for_each(|d| args.extend(["--delete", d]));
+        let o = cmd(&t, &args).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    assert!(put(&["d/x=src", "f=src"], &[]).0);
+    for bad in [
+        &["../up=src"][..],
+        &["a//b=src"],
+        &["./a=src"],
+        &["=src"],
+        &[".pail/config=src"],
+        &["x/.git/config=src"],
+        &["f/under=src"],
+        &["d=src"],
+        &["n=src", "n/m=src"],
+        &["n=src", "n=src"],
+    ] {
+        let (ok, err) = put(bad, &[]);
+        assert!(!ok, "put {bad:?} should fail");
+        assert!(err.starts_with("error: "), "{err}");
+    }
+    assert!(!put(&["both=src"], &["both"]).0);
+    // A file for a directory, when the directory goes in the same commit.
+    assert!(put(&["d=src", "f/under=src"], &["d/x", "f"]).0);
+    pail(&a, &["sync"]);
+    assert_eq!(read(&a.join("f/under")), "x");
+}

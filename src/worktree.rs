@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::blobs::{Blobs, CloneStats, clone_path};
 use crate::hash::Hash;
 use crate::hooks::{self, Hooks};
-use crate::local::LocalRepo;
+use crate::local::{LocalRepo, check_path};
 use crate::manifest::{Change, Entry, Kind, Loc};
 use crate::objects::now_date;
 use crate::repo::{CommitRequest, Delta, FileInput, Repo};
@@ -399,6 +399,9 @@ impl Checkout {
     /// in flight, so memory stays bounded (see `Repo::read_stream`) and the disk works while
     /// the network does.
     pub async fn materialize(&self, repo: &Repo, root: &Path, entries: &[Entry]) -> Result<()> {
+        for e in entries {
+            check_path(&e.path).context("refusing to check out the commit")?;
+        }
         let Some(blobs) = &self.blobs else {
             return self.write_direct(repo, root, entries).await;
         };
@@ -1434,6 +1437,9 @@ impl Worktree {
 
     /// Apply tree changes to disk and the stat cache.
     async fn apply_changes(&self, changes: &[Change]) -> Result<()> {
+        for c in changes {
+            check_path(&c.path).context("refusing to check out the commit")?;
+        }
         let mut cache = self.load_statcache();
         let writes: Vec<Entry> = changes.iter().filter_map(|c| c.new.clone()).collect();
         for c in changes.iter().filter(|c| c.new.is_none()) {
