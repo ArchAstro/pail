@@ -18,7 +18,7 @@ use crate::manifest::{
 };
 use crate::objects::{
     Commit, Landed, Lineage, RefValue, Rewrite, commit_key, page_key, ref_key, reflog_key,
-    validate_branch,
+    validate_branch, validate_new_branch,
 };
 use crate::pack::{
     CHUNK_THRESHOLD, INLINE_MAX, PACK_MAX, PackBuilder, chunk_key, chunk_spans, decode_blob,
@@ -484,7 +484,7 @@ impl Repo {
     pub async fn list_refs(&self) -> Result<Vec<(String, Hash)>> {
         let keys = self.store.list("refs/").await?;
         let futs = keys.into_iter().map(|(k, _)| async move {
-            let name = k.trim_start_matches("refs/").to_string();
+            let name = k.strip_prefix("refs/").unwrap_or(&k).to_string();
             let r = self.read_ref(&name).await?;
             Ok::<_, anyhow::Error>(r.map(|(h, _)| (name, h)))
         });
@@ -499,7 +499,7 @@ impl Repo {
     }
 
     async fn create_branch_leased(&self, name: &str, commit: Hash) -> Result<Version> {
-        validate_branch(name)?;
+        validate_new_branch(name)?;
         let body = Bytes::from(serde_json::to_vec(&self.ref_value(
             commit,
             vec![],
@@ -2164,6 +2164,9 @@ impl Repo {
                     .into());
                 }
                 bail!("branch {} does not exist", req.branch);
+            }
+            if head.is_none() {
+                validate_new_branch(&req.branch)?;
             }
             let parent = head.as_ref().map(|(r, _)| r.commit);
             if parent != req.base {

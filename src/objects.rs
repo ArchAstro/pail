@@ -304,6 +304,19 @@ pub fn validate_branch(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a branch may be made with this name. Stricter than [`validate_branch`]: gc in pail
+/// up to 0.1.1 does not see branches with `.tmp` in their name, or below `refs/`, and would
+/// collect them. Those that exist are read and written like any other.
+pub fn validate_new_branch(name: &str) -> Result<()> {
+    validate_branch(name)?;
+    anyhow::ensure!(
+        !name.contains(".tmp") && !name.starts_with("refs/"),
+        "invalid name for a new branch {name:?}: older pail versions take names with '.tmp', or \
+         that start with 'refs/', for something else and would delete its commits"
+    );
+    Ok(())
+}
+
 /// Current time as a Git-style `<unix seconds> +0000` date. `PAIL_DATE` (`<unix seconds>
 /// [<+zone>]`) stands in for it, as Git's GIT_AUTHOR_DATE/GIT_COMMITTER_DATE do: commit ids
 /// then depend only on content, for reproducible tests and scripts.
