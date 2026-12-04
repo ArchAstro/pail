@@ -485,9 +485,13 @@ func (c *combiner) round(ctx context.Context, head *RefValue, version store.Vers
 
 // baseOf is the files of in's base. ok is false if the base, or an object the intent names,
 // is gone: the intent outlived its writer's lease, which kept them from gc, so its writer is
-// dead. Landing it would name objects that do not exist.
+// dead. Landing it would name objects that do not exist. It is false too if this client cannot
+// read another's base, corrupt or over its MaxObject: that must not stop its own change.
 func (c *combiner) baseOf(ctx context.Context, in *intent) (base []Entry, ok bool, err error) {
 	r := c.w.r
+	skip := func(err error) bool {
+		return in != c.mine && (errors.Is(err, ErrNotFound) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrLimit))
+	}
 	root := EmptyRoot
 	if in == c.mine {
 		root = c.w.baseRoot
@@ -506,7 +510,7 @@ func (c *combiner) baseOf(ctx context.Context, in *intent) (base []Entry, ok boo
 		}
 		if in.base != (Hash{}) {
 			b, err := r.Commit(ctx, in.base)
-			if errors.Is(err, ErrNotFound) {
+			if skip(err) {
 				return nil, false, nil
 			}
 			if err != nil {
@@ -519,7 +523,7 @@ func (c *combiner) baseOf(ctx context.Context, in *intent) (base []Entry, ok boo
 		return base, true, nil
 	}
 	if base, err = r.Entries(ctx, root); err != nil {
-		if in != c.mine && errors.Is(err, ErrNotFound) {
+		if skip(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
