@@ -174,7 +174,16 @@ pub async fn doomed(
     let keep = live.of(prefix);
     let mut out = vec![];
     for o in repo.store.list_meta(prefix).await? {
-        let name = o.key[prefix.len()..].trim_end_matches(".pack");
+        // Anything but pail's own objects (64 hex digits, and `.pack` on a pack) is not gc's
+        // to judge: it cannot have marked it.
+        let name = o.key.strip_prefix(prefix);
+        let name = match prefix {
+            "packs/" => name.and_then(|n| n.strip_suffix(".pack")),
+            _ => name,
+        };
+        let Some(name) = name.filter(|n| Hash::from_hex(n).is_ok_and(|h| h.hex() == **n)) else {
+            continue;
+        };
         if keep.contains(name) {
             continue;
         }
