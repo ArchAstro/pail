@@ -480,10 +480,9 @@ impl Checkout {
         for e in shared {
             groups.entry(e.hash).or_default().push(e);
         }
-        let (cached, missing): (Vec<_>, Vec<_>) =
-            groups
-                .into_iter()
-                .partition(|(h, v)| blobs.has_whole(h, v[0].size));
+        let (cached, missing): (Vec<_>, Vec<_>) = groups
+            .into_iter()
+            .partition(|(h, v)| blobs.has_whole(h, v[0].size));
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(16);
@@ -1264,7 +1263,10 @@ impl Worktree {
         known: impl Iterator<Item = &'a String> + Clone,
     ) -> Result<()> {
         for s in spec {
-            if known.clone().any(|p| Self::matches(std::slice::from_ref(s), p)) {
+            if known
+                .clone()
+                .any(|p| Self::matches(std::slice::from_ref(s), p))
+            {
                 continue;
             }
             match lstat_in(&self.root, s)? {
@@ -1287,9 +1289,7 @@ impl Worktree {
             files: disk,
             unnameable,
         } = self.scan(index.keys().cloned())?;
-        if !tracked_only
-            && let Some(p) = unnameable.iter().find(|p| Self::matches(spec, p))
-        {
+        if !tracked_only && let Some(p) = unnameable.iter().find(|p| Self::matches(spec, p)) {
             bail!("can't add {p}: its name is not UTF-8 (rename or ignore it)");
         }
         self.check_spec(spec, index.keys().chain(disk.keys()).chain(base.keys()))?;
@@ -1586,7 +1586,10 @@ impl Worktree {
             theirs.retain(|c| !self.stage.contains_key(&c.path));
             let blocked = self.in_the_way(&self.status().await?, &theirs)?;
             if !blocked.is_empty() {
-                bail!("others changed {}, which you have here too", blocked.join(", "));
+                bail!(
+                    "others changed {}, which you have here too",
+                    blocked.join(", ")
+                );
             }
             self.apply_changes(&theirs).await?;
         }
