@@ -362,6 +362,27 @@ async fn leftover_temporary_files_are_not_branches() {
     collect(&repo).await.unwrap();
 }
 
+/// The same objects through a store URL written another way (`a//b`, escapes): listed keys are
+/// still relative to it. They came back with the wrong number of characters cut off, so a
+/// writer using such a URL did not see gc's lease, and no branch was listed.
+#[tokio::test]
+async fn listed_keys_do_not_depend_on_how_the_url_is_written() {
+    let emulator = pail::gcs_emulator::GcsEmulator::start("127.0.0.1:0").unwrap();
+    for url in ["gs://b/x//y", "gs://b/my%20repo", "gs://b/r%C3%A9po/"] {
+        let store = Store::open_with_gcs_base(url, None, Some(emulator.url())).unwrap();
+        let repo = Repo::with_store(store.clone(), None);
+        commit(&repo, "main", None, &[("a", "a")]).await;
+        let refs = store.list("refs/").await.unwrap();
+        assert_eq!(refs[0].0, "refs/main", "{url}");
+        let gc = Lease::exclusive(&store, Duration::ZERO).await.unwrap();
+        assert!(
+            Lease::shared(&store, Duration::ZERO).await.is_err(),
+            "{url}: a writer ran under gc"
+        );
+        gc.release().await.unwrap();
+    }
+}
+
 // ---------- gc's reads ----------
 
 /// A rewrite record keeps what it names. One that gc cannot read stops it: skipping it

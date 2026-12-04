@@ -560,10 +560,10 @@ impl Store {
     pub async fn list_meta(&self, prefix: &str) -> Result<Vec<ObjInfo>> {
         let _trace = Trace::start("list", prefix);
         let p = self.path(prefix.trim_end_matches('/'));
-        let strip = if self.prefix.is_empty() {
-            0
-        } else {
-            self.prefix.len() + 1
+        // What the store calls the prefix: not always how the URL wrote it (`a//b`, escapes).
+        let strip = match Path::from(self.prefix.as_str()).as_ref().len() {
+            0 => 0,
+            n => n + 1,
         };
         let items: Vec<_> = match self.retry(|| self.inner.list(Some(&p)).try_collect()).await {
             Ok(v) => v,
