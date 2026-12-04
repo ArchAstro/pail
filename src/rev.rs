@@ -132,7 +132,7 @@ impl Ctx {
     /// or guard a write, by it.
     pub async fn store_default_branch(&self) -> Result<String> {
         let b = match self.repo.store.get_opt(STORE_HEAD_KEY).await? {
-            Some((d, _)) => serde_json::from_slice::<StoreHead>(&d)?.branch,
+            Some((d, _)) => crate::format::decode::<StoreHead>("HEAD", &d)?.branch,
             // Stores made before HEAD existed: the configured default.
             None => self.config.default_branch(),
         };

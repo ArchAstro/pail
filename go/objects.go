@@ -104,6 +104,9 @@ func DecodeCommit(id Hash, data []byte) (*Commit, error) {
 	if got := HashOf(data); got != id {
 		return nil, fmt.Errorf("%w: commit hash mismatch: expected %s, got %s", ErrCorrupt, id, got)
 	}
+	if err := checkFormat("commit "+id.Short(), data); err != nil {
+		return nil, err
+	}
 	var c Commit
 	if err := serde.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("%w: commit %s: %w", ErrCorrupt, id.Short(), err)
@@ -418,6 +421,9 @@ func (r *RefValue) Encode() []byte {
 
 // DecodeRef reads a ref's body.
 func DecodeRef(data []byte) (*RefValue, error) {
+	if err := checkFormat("the branch", data); err != nil {
+		return nil, err
+	}
 	var r RefValue
 	if err := serde.Unmarshal(data, &r); err != nil {
 		return nil, fmt.Errorf("%w: ref: %w", ErrCorrupt, err)

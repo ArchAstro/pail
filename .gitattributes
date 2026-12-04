@@ -5,3 +5,6 @@ go/pail_refinement_gen_test.go linguist-generated=true
 verify/store-refinements.json linguist-generated=true
 tests/store_refinement/generated.rs linguist-generated=true
 THIRD_PARTY_NOTICES.md linguist-generated=true
+format/v1/** -text
+format/v1/bucket/** linguist-generated=true
+format/v1/files.json linguist-generated=true

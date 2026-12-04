@@ -141,6 +141,9 @@ func (r *Repo) readRewrite(ctx context.Context, branch, id string) (*Rewrite, er
 	if err != nil {
 		return nil, err
 	}
+	if err := checkFormat("rewrite "+branch+"/"+id, data); err != nil {
+		return nil, err
+	}
 	var rw Rewrite
 	if err := serde.Unmarshal(data, &rw); err != nil {
 		return nil, fmt.Errorf("%w: rewrite %s/%s: %w", ErrCorrupt, branch, id, err)

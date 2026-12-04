@@ -322,6 +322,15 @@ enum Cmd {
         #[arg(long, default_value_t = 600)]
         wait_secs: u64,
     },
+    /// Check that everything branches reach is stored and undamaged
+    #[command(after_long_help = cli_help::FSCK)]
+    Fsck {
+        /// The store (default: this repository's).
+        store: Option<String>,
+        /// Read every file's contents too (downloads the whole store).
+        #[arg(long)]
+        contents: bool,
+    },
     /// Housekeeping that changes how data is stored, not what (repack).
     #[command(subcommand, arg_required_else_help = true, after_long_help = cli_help::MAINTENANCE)]
     Maintenance(MaintenanceCmd),
@@ -1545,7 +1554,7 @@ async fn run(cli: Cli) -> Result<()> {
             let repo = Repo::remote(&store)?;
             let head = repo.store.get_opt(pail::rev::STORE_HEAD_KEY).await?;
             let default = match &head {
-                Some((d, _)) => serde_json::from_slice::<pail::rev::StoreHead>(d)?.branch,
+                Some((d, _)) => pail::format::decode::<pail::rev::StoreHead>("HEAD", d)?.branch,
                 None => Config::load(None).default_branch(),
             };
             let branch = branch.unwrap_or_else(|| default.clone());
@@ -2206,6 +2215,27 @@ async fn run(cli: Cli) -> Result<()> {
             let f = out.finish();
             r?;
             f?;
+        }
+        Cmd::Fsck { store, contents } => {
+            let store = match store {
+                Some(s) => Repo::remote(&pail::rev::store_url(&s)?)?.store,
+                None => Ctx::open(None, cli.repo, ids).await?.repo.store,
+            };
+            let r = pail::fsck::fsck(&store, contents).await?;
+            for p in &r.problems {
+                println!("{p}");
+            }
+            let read = match contents {
+                true => format!("read {} of contents", fmt_bytes(r.bytes_read)),
+                false => "contents not read (--contents reads them)".to_string(),
+            };
+            println!(
+                "checked {} refs, {} commits, {} pages, {} packs, {} chunks; {read}",
+                r.refs, r.commits, r.pages, r.packs, r.chunks
+            );
+            if !r.problems.is_empty() {
+                bail!("{} problem(s) found", r.problems.len());
+            }
         }
         Cmd::Gc {
             store,

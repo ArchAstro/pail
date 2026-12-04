@@ -134,9 +134,14 @@ const MAX_SKEW: Duration = Duration::from_secs(LEASE_TTL.as_secs() / 6);
 /// time is that of `mine`, in the same listing, plus how long ago it was written. So a clock
 /// that is off can make a dead lease look alive, but not a live one dead: with a clock ten
 /// minutes ahead, gc saw no writers and writers saw no gc.
+///
+/// Fails if the bucket is in a newer format.
 async fn others(store: &Store, mine: &str, sent: Duration) -> Result<Vec<(String, LeaseKind)>> {
     let wall = store.clock().unix_secs();
     let listed = store.list_meta(LOCKS).await?;
+    for o in &listed {
+        crate::format::check_marker(&o.key)?;
+    }
     let since = store.clock().instant().saturating_sub(sent).as_secs() as i64;
     let now = match listed.iter().find(|o| o.key == mine) {
         Some(o) => wall.min(o.modified + since + MAX_SKEW.as_secs() as i64),
@@ -147,6 +152,20 @@ async fn others(store: &Store, mine: &str, sent: Duration) -> Result<Vec<(String
         .filter(|o| o.key != mine && now - o.modified <= LEASE_TTL.as_secs() as i64)
         .filter_map(|o| kind_of(&o.key).map(|k| (o.key, k)))
         .collect())
+}
+
+/// [`others`], taking `mine` back if it fails: left behind, it would keep gc (or, an exclusive
+/// one, every writer) out until it expires.
+async fn others_or_release(
+    store: &Store,
+    mine: &str,
+    sent: Duration,
+) -> Result<Vec<(String, LeaseKind)>> {
+    let found = others(store, mine, sent).await;
+    if found.is_err() {
+        let _ = store.delete(mine).await;
+    }
+    found
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -218,7 +237,7 @@ impl Lease {
         let started = Instant::now();
         for attempt in 0.. {
             let (key, sent) = Lease::write(store, LeaseKind::Shared).await?;
-            let held_by_gc = others(store, &key, sent)
+            let held_by_gc = others_or_release(store, &key, sent)
                 .await?
                 .into_iter()
                 .find(|(_, k)| *k == LeaseKind::Exclusive);
@@ -245,7 +264,7 @@ impl Lease {
         'write: loop {
             let (key, sent) = Lease::write(store, LeaseKind::Exclusive).await?;
             loop {
-                let others = others(store, &key, sent).await?;
+                let others = others_or_release(store, &key, sent).await?;
                 let blocked = if let Some((gc, _)) =
                     others.iter().find(|(_, k)| *k == LeaseKind::Exclusive)
                 {

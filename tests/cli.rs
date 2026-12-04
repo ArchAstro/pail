@@ -3309,6 +3309,49 @@ fn a_hostile_tree_cannot_leave_the_working_copy() {
     assert_eq!(read(&t.join("outside/keep")), "keep");
 }
 
+#[test]
+fn fsck_reports_damage_and_trees_nobody_can_check_out() {
+    use pail::manifest::Kind::File;
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    let big = "x".repeat(5000);
+    write(&a.join("big"), &big);
+    pail(&a, &["add", "big"]);
+    pail(&a, &["commit", "-m", "big"]);
+    pail(&a, &["fsck"]);
+    pail(&t, &["fsck", &store, "--contents"]);
+
+    let packs: Vec<_> = std::fs::read_dir(t.join("bucket/packs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let whole = std::fs::read(&packs[0]).unwrap();
+    let mut damaged = whole.clone();
+    damaged[10] ^= 1;
+    let mut perm = std::fs::metadata(&packs[0]).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    std::fs::set_permissions(&packs[0], perm).unwrap();
+    std::fs::write(&packs[0], damaged).unwrap();
+    pail(&t, &["fsck", &store]); // reads no contents
+    let o = cmd(&t, &["fsck", &store, "--contents"]).output().unwrap();
+    assert!(!o.status.success());
+    let said = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+    assert!(said.contains("does not match its hash"), "{said}");
+    std::fs::write(&packs[0], whole).unwrap();
+
+    plant(
+        &store,
+        &[("d", File, "x"), ("d/x", File, "x"), (".git/y", File, "x")],
+        &[],
+    );
+    let o = cmd(&t, &["fsck", &store]).output().unwrap();
+    assert!(!o.status.success());
+    let said = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+    assert!(said.contains("d is both a file and a directory"), "{said}");
+    assert!(said.contains(".git/y: the path is in a"), "{said}");
+}
+
 /// A working copy made before unsafe paths were refused can follow its branch once the path is
 /// gone from it, and the file here is left alone.
 #[test]

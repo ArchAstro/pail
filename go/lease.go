@@ -122,6 +122,8 @@ func takeLease(ctx context.Context, s *store.Store, clk clock, wait time.Duratio
 // clock maxSkew ahead of the store's. One further ahead counts as that far: the store's time is
 // that of mine, in the same listing, plus how long ago it was written. So a clock that is off
 // can make a dead lease look alive, but not a live one dead.
+//
+// It fails if the bucket is in a newer format.
 func exclusiveLease(ctx context.Context, s *store.Store, clk clock, mine string, sent time.Duration) (string, error) {
 	objs, err := s.List(ctx, locksPrefix)
 	if err != nil {
@@ -129,6 +131,9 @@ func exclusiveLease(ctx context.Context, s *store.Store, clk clock, mine string,
 	}
 	now := clk.Now().Unix()
 	for _, o := range objs {
+		if err := checkMarker(o.Key); err != nil {
+			return "", err
+		}
 		if o.Key == mine && !o.Modified.IsZero() {
 			now = min(now, o.Modified.Add(clk.Mono()-sent+maxSkew).Unix())
 		}
