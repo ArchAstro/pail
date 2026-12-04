@@ -422,10 +422,11 @@ impl Repo {
 
     /// Run `op` holding the write lease.
     async fn with_lease<T>(&self, op: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        self.leases.enter(&self.store, self.lease_wait).await?;
+        // A guard, so that an `op` dropped half-way (a timeout around it) lets go too.
+        let writing = self.writing().await?;
         let out = op.await;
         // A lease left behind only expires: the outcome stands.
-        let _ = self.leases.leave().await;
+        let _ = writing.done().await;
         out
     }
 
