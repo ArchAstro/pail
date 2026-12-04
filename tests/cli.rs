@@ -2934,3 +2934,96 @@ fn pr_plugin_commands() {
     ok(&w, &["pr", "checkout", "1"], alice);
     assert!(pail(&w, &["status"]).contains("pr/feat"));
 }
+
+/// A store with two working copies of it, `a` and `b`.
+fn pair(t: &Path) -> (String, std::path::PathBuf, std::path::PathBuf) {
+    let store = format!("file://{}", t.join("bucket").display());
+    pail(t, &["init", &store]);
+    pail(t, &["clone", &store, "a"]);
+    pail(t, &["clone", &store, "b"]);
+    (store, t.join("a"), t.join("b"))
+}
+
+fn temp() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = std::fs::canonicalize(tmp.path()).unwrap();
+    (tmp, t)
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+#[test]
+fn sync_and_switch_never_overwrite_untracked_files() {
+    let (_tmp, t) = temp();
+    let (_, a, b) = pair(&t);
+    write(&a.join("note"), "theirs");
+    write(&a.join("build.log"), "theirs");
+    write(&a.join("becomes-file"), "theirs");
+    write(&a.join("becomes-dir/x"), "theirs");
+    write(&a.join("same"), "same");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "add"]);
+
+    write(&b.join(".gitignore"), "*.log\n");
+    write(&b.join("same"), "same");
+    for (mine, blocker) in [
+        ("note", "note"),
+        ("build.log", "build.log"), // ignored, still the only copy
+        ("becomes-file/deep/mine", "becomes-file/deep/mine"),
+        ("becomes-dir", "becomes-dir"),
+    ] {
+        write(&b.join(mine), "mine");
+        let err = pail_fails(&b, &["sync"]);
+        assert!(err.contains(blocker), "{err}");
+        assert_eq!(read(&b.join(mine)), "mine");
+        assert!(!pail(&b, &["ls", "-r"]).contains("note"), "base unmoved");
+        let top = b.join(mine.split('/').next().unwrap());
+        if top.is_dir() {
+            std::fs::remove_dir_all(top).unwrap();
+        } else {
+            std::fs::remove_file(top).unwrap();
+        }
+    }
+    pail(&b, &["sync"]);
+    assert_eq!(read(&b.join("becomes-dir/x")), "theirs");
+
+    // The same for switch.
+    pail(&a, &["switch", "-c", "feature"]);
+    write(&a.join("only-there"), "theirs");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "feature"]);
+    write(&b.join("only-there"), "mine");
+    let err = pail_fails(&b, &["switch", "feature"]);
+    assert!(err.contains("only-there"), "{err}");
+    assert_eq!(read(&b.join("only-there")), "mine");
+    assert!(pail(&b, &["status"]).starts_with("on main"));
+    std::fs::remove_file(b.join("only-there")).unwrap();
+    pail(&b, &["switch", "feature"]);
+    assert_eq!(read(&b.join("only-there")), "theirs");
+}
+
+/// A sync killed after it wrote some files: the next one finishes the job.
+#[test]
+fn an_interrupted_sync_is_finished_by_the_next() {
+    let (_tmp, t) = temp();
+    let (_, a, b) = pair(&t);
+    for f in ["edited", "gone"] {
+        write(&a.join(f), "1");
+    }
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "1"]);
+    pail(&b, &["sync"]);
+    write(&a.join("edited"), "2");
+    write(&a.join("new"), "2");
+    std::fs::remove_file(a.join("gone")).unwrap();
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "2"]);
+    // What the dead sync had done: everything but moving its base.
+    write(&b.join("edited"), "2");
+    write(&b.join("new"), "2");
+    std::fs::remove_file(b.join("gone")).unwrap();
+    pail(&b, &["sync"]);
+    assert!(pail(&b, &["status"]).contains("clean"));
+}
