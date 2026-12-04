@@ -120,7 +120,7 @@ func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid store url %s: %w", rawURL, err)
 	}
-	prefix := strings.Trim(u.Path, "/")
+	prefix := strings.Trim(u.EscapedPath(), "/")
 	var b Backend
 	switch u.Scheme {
 	case "file":
@@ -149,7 +149,13 @@ func Open(ctx context.Context, rawURL string, opts Options) (*Store, error) {
 			return nil, fmt.Errorf("missing bucket in %s", rawURL)
 		}
 		// object_store escapes some characters in object names that Go would send as they
-		// are; a prefix of plain characters is named the same by both.
+		// are, and drops empty segments; the Rust pail's URL parser resolves dot segments. A
+		// prefix of plain segments is named the same by both.
+		for _, seg := range strings.Split(prefix, "/") {
+			if prefix != "" && (seg == "" || seg == "." || seg == "..") {
+				return nil, fmt.Errorf("store prefix %q: no empty, . or .. segments", prefix)
+			}
+		}
 		for _, c := range prefix {
 			if !(c < 0x80 && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_./", c))) {
 				return nil, fmt.Errorf("store prefix %q: use letters, digits and -_./", prefix)
