@@ -3821,3 +3821,20 @@ fn store_paths_with_url_characters_are_different_stores() {
     }
     assert!(!t.join("s").exists(), "nothing was written to another path");
 }
+
+#[test]
+fn damaged_state_files_are_named() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    write(&a.join("f"), "f");
+    pail(&a, &["add", "f"]);
+    for name in ["stage.json", "HEAD.json"] {
+        let p = a.join(".pail").join(name);
+        let whole = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &whole[..whole.len() / 2]).unwrap();
+        let err = pail_fails(&a, &["status"]);
+        assert!(err.contains(&format!(".pail/{name} is damaged")), "{err}");
+        std::fs::write(&p, &whole).unwrap();
+    }
+    assert!(pail(&a, &["status"]).contains("A f"));
+}
