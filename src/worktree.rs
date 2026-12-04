@@ -1254,6 +1254,26 @@ impl Worktree {
             .any(|s| s.is_empty() || path == s || path.starts_with(&format!("{s}/")))
     }
 
+    /// Fail if a selected path names nothing: a typo must not pass for work done.
+    fn check_spec<'a>(
+        &self,
+        spec: &[String],
+        known: impl Iterator<Item = &'a String> + Clone,
+    ) -> Result<()> {
+        for s in spec {
+            if known.clone().any(|p| Self::matches(std::slice::from_ref(s), p)) {
+                continue;
+            }
+            match lstat_in(&self.root, s)? {
+                Some(md) if md.is_dir() => {}
+                _ if s.is_empty() => {}
+                Some(_) => bail!("{s} is not tracked (untracked or ignored)"),
+                None => bail!("no file matches {s}"),
+            }
+        }
+        Ok(())
+    }
+
     /// Stage the current disk state of the selected paths (`""` selects everything).
     /// With `tracked_only`, new untracked files are skipped (as `commit -a` does).
     pub async fn add(&mut self, spec: &[String], tracked_only: bool) -> Result<usize> {
@@ -1269,6 +1289,7 @@ impl Worktree {
         {
             bail!("can't add {p}: its name is not UTF-8 (rename or ignore it)");
         }
+        self.check_spec(spec, index.keys().chain(disk.keys()).chain(base.keys()))?;
         let candidates: BTreeSet<String> = index
             .keys()
             .chain(disk.keys())
@@ -1826,6 +1847,7 @@ impl Worktree {
         let base = self.base_entries().await?;
         let index = self.index_view(&base);
         let disk = self.scan(index.keys().cloned())?.files;
+        self.check_spec(spec, index.keys().chain(base.keys()))?;
         let pending = dot(&self.root).join("pending");
         let mut fetch = vec![];
         let mut n = 0;
