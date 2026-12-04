@@ -3309,6 +3309,36 @@ fn a_hostile_tree_cannot_leave_the_working_copy() {
     assert_eq!(read(&t.join("outside/keep")), "keep");
 }
 
+/// A working copy made before unsafe paths were refused can follow its branch once the path is
+/// gone from it, and the file here is left alone.
+#[test]
+fn an_unsafe_path_can_leave_a_branch() {
+    for path in [".git/x", ".pail/config", ".PAIL/x"] {
+        let (_tmp, t) = temp();
+        let (store, _, b) = pair(&t);
+        plant(&store, &[(path, pail::manifest::Kind::File, "x")], &[]);
+        // As if it had been checked out.
+        let tip = pail(&t, &["--store", &store, "rev-parse", "main"]);
+        let head = b.join(".pail/HEAD.json");
+        let mut v: serde_json::Value = serde_json::from_str(&read(&head)).unwrap();
+        v["base"] = tip.trim().into();
+        write(&head, &v.to_string());
+        if !b.join(path).exists() {
+            write(&b.join(path), "mine");
+        }
+        let mine = read(&b.join(path));
+        pail(
+            &t,
+            &[
+                "--store", &store, "put", "main", "-m", "mend", "--delete", path,
+            ],
+        );
+        pail(&b, &["sync"]);
+        assert_eq!(read(&b.join(path)), mine, "{path}");
+        pail(&t, &["clone", &store, "fresh"]);
+    }
+}
+
 #[test]
 fn put_refuses_trees_nobody_can_check_out() {
     let (_tmp, t) = temp();
