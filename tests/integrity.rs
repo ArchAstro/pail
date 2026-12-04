@@ -439,6 +439,26 @@ async fn gc_leaves_objects_it_does_not_know() {
     assert_eq!(report.deleted, [garbage]);
 }
 
+/// A store that answers a listing with "not found" (a proxy or a gateway route that is down
+/// for a moment, a bucket name that is wrong) has not said that there are no branches.
+#[tokio::test]
+async fn a_listing_not_found_is_not_an_empty_one() {
+    let mem = Arc::new(InMemory::new());
+    let good = faulty(&mem, |_, _| Act::Pass);
+    let repo = Repo::with_store(good.clone(), None);
+    commit(&repo, "main", None, &[("a", &big("a"))]).await;
+    let flaky = faulty(&mem, |op, key| {
+        if op == "list" && key == "refs" {
+            Act::NotFound
+        } else {
+            Act::Pass
+        }
+    });
+    let r = collect(&Repo::with_store(flaky, None)).await;
+    read_back(&good, "main").await.expect("main was collected");
+    r.expect_err("gc took a failed listing for an empty one");
+}
+
 // ---------- leases and clocks ----------
 
 /// A clock whose wall time is off, and whose monotonic time a test can move.
