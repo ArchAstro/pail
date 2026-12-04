@@ -531,6 +531,28 @@ async fn a_clock_that_is_ahead_does_not_expire_live_leases() {
     gc.release().await.unwrap();
 }
 
+/// A writer that may not delete its lease is still kept out by gc's. The refused delete was
+/// taken for a store that has no leases at all, so the writer went ahead under gc.
+#[tokio::test]
+async fn a_refused_lease_delete_does_not_let_a_writer_past_gc() {
+    let mem = Arc::new(InMemory::new());
+    let good = faulty(&mem, |_, _| Act::Pass);
+    let repo = Repo::with_store(good.clone(), None);
+    let c = commit(&repo, "main", None, &[("a", "a")]).await;
+    let gc = Lease::exclusive(&good, Duration::ZERO).await.unwrap();
+    let no_delete = faulty(&mem, |op, _| match op {
+        "delete" => Act::Forbidden,
+        _ => Act::Pass,
+    });
+    let mut writer = Repo::with_store(no_delete, None);
+    writer.lease_wait = Duration::ZERO;
+    writer
+        .create_branch("b", c)
+        .await
+        .expect_err("wrote under gc");
+    gc.release().await.unwrap();
+}
+
 // ---------- replies ----------
 
 /// Refuses the first swap of `refs/main` made while armed, though it was done.
