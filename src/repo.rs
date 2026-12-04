@@ -1,7 +1,7 @@
 //! Repository operations over a store: reading and writing trees, files and commits,
 //! and the compare-and-swap commit protocol.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -262,6 +262,64 @@ pub struct MovedError {
     pub branch: String,
     pub expected: Hash,
     pub now: Hash,
+}
+
+/// A change that no tree may have: a path that no working copy can hold, or a file where the
+/// tree has a directory.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidChangeError(pub String);
+
+/// Why `path` may not be in a tree, if so: it is not a plain relative path, or it is pail's own
+/// directory in a working copy, where a checkout would write hooks and state.
+pub(crate) fn bad_path(path: &str) -> Option<&'static str> {
+    if path.contains('\0') {
+        Some("has a NUL")
+    } else if path.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        Some("is not a plain relative path")
+    } else if path.split('/').next() == Some(crate::local::DOT) {
+        Some("is pail's own")
+    } else {
+        None
+    }
+}
+
+/// The directories `path` is in, deepest first.
+fn dirs_of(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(path.rsplit_once('/'), |(d, _)| d.rsplit_once('/')).map(|(d, _)| d)
+}
+
+/// A path of `files` that is a directory of `path`, or is in it.
+fn clash<'a, V>(files: &'a BTreeMap<String, V>, path: &str, is: fn(&V) -> bool) -> Option<&'a str> {
+    let above = dirs_of(path)
+        .filter_map(|d| files.get_key_value(d))
+        .find(|(_, v)| is(v));
+    let below = || {
+        let dir = format!("{path}/");
+        files
+            .range(dir.clone()..)
+            .take_while(|(p, _)| p.starts_with(&dir))
+            .find(|(_, v)| is(v))
+    };
+    above.or_else(below).map(|(p, _)| p.as_str())
+}
+
+/// The paths of `theirs` (the changes between a delta's base and the tree it is to apply to)
+/// that `delta` cannot go on top of: those it writes too, and files where it has a directory
+/// or the other way around.
+fn overlaps(theirs: Vec<Change>, delta: &Delta) -> BTreeSet<String> {
+    let theirs: BTreeMap<String, bool> = theirs
+        .into_iter()
+        .map(|c| (c.path, c.new.is_some()))
+        .collect();
+    let mut out: BTreeSet<String> = theirs
+        .keys()
+        .filter(|p| delta.contains_key(*p))
+        .cloned()
+        .collect();
+    let puts = delta.iter().filter(|(_, e)| e.is_some());
+    out.extend(puts.filter_map(|(p, _)| clash(&theirs, p, |there| *there).map(str::to_string)));
+    out
 }
 
 /// Raised by a commit with [`CommitOptions::exact_base`] when the branch is not at its base.
@@ -915,6 +973,10 @@ impl Repo {
                 paths.push(p.clone());
             }
         }
+        // Nor may it put a file where the target has a directory, or the other way around.
+        let mut all = overlay.clone();
+        all.extend(delta.clone());
+        paths.extend(self.clashes(target_root, &all).await?);
         if paths.is_empty() {
             Ok(())
         } else {
@@ -1292,6 +1354,101 @@ impl Repo {
             files,
             bytes,
         })
+    }
+
+    /// Fail with [`InvalidChangeError`] if `delta` on tree `root` is one that no tree may have.
+    pub(crate) async fn check_tree(&self, root: Hash, delta: &Delta) -> Result<()> {
+        for (path, e) in delta {
+            let Some(e) = e else { continue };
+            let wrong = if e.path != *path {
+                Some("is the entry of another path")
+            } else if matches!(e.loc, Loc::Unresolved) {
+                Some("has no known location")
+            } else {
+                bad_path(path)
+            };
+            if let Some(wrong) = wrong {
+                return Err(
+                    InvalidChangeError(format!("cannot commit {path:?}: it {wrong}")).into(),
+                );
+            }
+        }
+        if let Some(p) = self.clashes(root, delta).await?.first() {
+            return Err(InvalidChangeError(format!(
+                "cannot commit: {p:?} and another path would need one name to be a file and a \
+                 directory"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The paths that keep the puts of `delta` from being in one tree with what it leaves of
+    /// tree `root`: files where a put has a directory, or a directory where one has a file.
+    ///
+    /// Only paths new to the tree are looked for, and those beside a file of the same directory
+    /// need no more than the page that gets them. A new top directory can cost a read of one
+    /// more page, where a file of its name would be.
+    async fn clashes(&self, root: Hash, delta: &Delta) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        let (refs, _) = self.leaf_refs(root).await?;
+        let mut free: HashSet<&str> = HashSet::new();
+        for (path, _) in delta.iter().filter(|(_, e)| e.is_some()) {
+            if let Some(c) = clash(delta, path, Option::is_some) {
+                out.insert(c.to_string());
+            }
+            // The entry at `path` or after it, and the one before that, if in the same page.
+            let (before, at) = self.around(&refs, path).await?;
+            if at.as_deref() == Some(path) {
+                continue;
+            }
+            let near = |d: &str| {
+                [&before, &at]
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p.strip_prefix(d).is_some_and(|rest| rest.starts_with('/')))
+            };
+            for d in dirs_of(path) {
+                // A directory of the tree is no file of it, and nor are those it is in.
+                if near(d) || !free.insert(d) {
+                    break;
+                }
+                if !delta.contains_key(d) && self.around(&refs, d).await?.1.as_deref() == Some(d) {
+                    out.insert(d.to_string());
+                }
+            }
+            let dir = format!("{path}/");
+            let mut at = match at {
+                // Names such as `path.txt` sort between `path` and `path/`.
+                Some(p) if p.starts_with(path) => self.around(&refs, &dir).await?.1,
+                _ => None,
+            };
+            while let Some(p) = at.filter(|p| p.starts_with(&dir)) {
+                if !matches!(delta.get(&p), Some(None)) {
+                    out.insert(p);
+                    break;
+                }
+                at = self.around(&refs, &format!("{p}\0")).await?.1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The first path of a tree (its leaves are `refs`) that is not before `path`, and the one
+    /// before that if it is in the same leaf.
+    async fn around(&self, refs: &[Child], path: &str) -> Result<(Option<String>, Option<String>)> {
+        let i = refs.partition_point(|c| c.key.as_str() < path);
+        // Past the last leaf: what is before it is at that leaf's end.
+        let Some(c) = refs.get(i) else {
+            return Ok((refs.last().map(|c| c.key.clone()), None));
+        };
+        let page = self.page(&c.hash).await?;
+        let Page::Leaf(es) = &*page else {
+            bail!("expected leaf")
+        };
+        let j = es.partition_point(|e| e.path.as_str() < path);
+        let name = |j: usize| es.get(j).map(|e| e.path.clone());
+        Ok((j.checked_sub(1).and_then(name), name(j)))
     }
 
     // ---------- file contents ----------
@@ -1740,6 +1897,7 @@ impl Repo {
         f: &CommitFields,
     ) -> Result<PreparedCommit> {
         let parent_root = self.root_of(parent).await?;
+        self.check_tree(parent_root, delta).await?;
         let tree = self.apply_delta(parent_root, delta).await?;
         // The exact change against `parent`: paths whose kind or content differ (no-op edits
         // drop out).
@@ -1999,20 +2157,17 @@ impl Repo {
             } else {
                 // Paths `onto` changed since what the rest of the stack builds on must not be
                 // touched by it.
-                let theirs: std::collections::BTreeSet<String> = self
+                let theirs = self
                     .diff(
                         self.root_of(Some(from)).await?,
                         self.root_of(Some(onto_tip)).await?,
                     )
-                    .await?
-                    .into_iter()
-                    .map(|c| c.path)
-                    .collect();
+                    .await?;
                 let mut deltas = vec![];
-                let mut overlap = std::collections::BTreeSet::new();
+                let mut overlap = BTreeSet::new();
                 for h in &stack {
                     let d = self.delta_of(h).await?;
-                    overlap.extend(d.keys().filter(|p| theirs.contains(*p)).cloned());
+                    overlap.extend(overlaps(theirs.clone(), &d));
                     deltas.push(d);
                 }
                 if !overlap.is_empty() {
@@ -2466,7 +2621,7 @@ impl Repo {
     }
 
     /// Fail with a conflict if `delta` touches a path that changed between `base_root` and
-    /// `parent`.
+    /// `parent`, or puts a file where a directory is now or the other way around.
     pub async fn check_disjoint(
         &self,
         branch: &str,
@@ -2476,15 +2631,11 @@ impl Repo {
     ) -> Result<()> {
         let head_root = self.root_of(parent).await?;
         let theirs = self.diff(base_root, head_root).await?;
-        let overlap: Vec<String> = theirs
-            .into_iter()
-            .filter(|c| delta.contains_key(&c.path))
-            .map(|c| c.path)
-            .collect();
+        let overlap = overlaps(theirs, delta);
         if !overlap.is_empty() {
             return Err(ConflictError {
                 branch: branch.to_string(),
-                paths: overlap,
+                paths: overlap.into_iter().collect(),
             }
             .into());
         }
@@ -2799,7 +2950,14 @@ impl Repo {
                 let kept = self.kept_relocs(root, &relocs, &delta).await?;
                 delta.extend(kept);
             }
-            let p = self.prepare_commit(Some(parent), &delta, &fields).await?;
+            let p = match self.prepare_commit(Some(parent), &delta, &fields).await {
+                Ok(p) => p,
+                Err(e) if other && e.downcast_ref::<InvalidChangeError>().is_some() => {
+                    combine_trace(|| format!("skip {} ({e})", intent.id));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             parent = p.commit;
             batch.push(Landed {
                 intent: intent.id.clone(),
