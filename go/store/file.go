@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -124,10 +125,9 @@ func (f *File) info(key string, st fs.FileInfo) ObjInfo {
 	}
 }
 
-// tmpName is a temporary file beside p; a name containing ".tmp" is never listed.
-func tmpName(p string) string {
-	return p + ".tmp" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatUint(rand.Uint64(), 36)
-}
+// tmpName is a temporary file beside p, named as object_store names its own: listings leave it
+// out in both languages, and no object's name has a "#" in it.
+func tmpName(p string) string { return p + "#" + strconv.FormatUint(rand.Uint64(), 10) }
 
 func writeTmp(p string, data []byte) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -229,9 +229,16 @@ func (f *File) swap(p string, data []byte, expected *Version) (Version, error) {
 	return localVersion(data), nil
 }
 
-// staging reports whether a file name is object_store's staging name for a local write,
-// which its listings leave out (local.rs is_valid_file_path).
+// rustTmp matches the temporary file of a compare-and-swap by the Rust pail (store.rs
+// local_cas: <name>.tmp<pid>), and by Go before it used staging names (.tmp<pid>-<random>).
+var rustTmp = regexp.MustCompile(`\.tmp[0-9]+(-[0-9a-z]+)?$`)
+
+// staging reports whether a file name is that of a write in progress: object_store's (local.rs
+// is_valid_file_path) and ours, <name>#<digits>, or rustTmp.
 func staging(name string) bool {
+	if rustTmp.MatchString(name) {
+		return true
+	}
 	_, suffix, ok := strings.Cut(name, "#")
 	if !ok || suffix == "" {
 		return false
@@ -278,8 +285,8 @@ func (f *File) List(_ context.Context, prefix string) ([]ObjInfo, error) {
 			return err
 		}
 		key := filepath.ToSlash(rel)
-		if staging(d.Name()) {
-			return nil // a write in progress by object_store (the Rust pail): <name>#<digits>
+		if key == ".lock" || staging(d.Name()) {
+			return nil
 		}
 		out = append(out, f.info(key, st))
 		return nil

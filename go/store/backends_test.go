@@ -34,12 +34,13 @@ func TestCloudPrefixesArePlain(t *testing.T) {
 	}
 }
 
-// object_store stages a local write at <name>#<digits>; listings leave those out.
-func TestFileListingsSkipObjectStoreStagingFiles(t *testing.T) {
+// Listings leave out writes in progress: object_store's, <name>#<digits>, and those of the Rust
+// pail's swaps, <name>.tmp<pid>. Nothing else is taken for one.
+func TestFileListingsSkipTemporaryFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(context.Background(), "file://"+dir, Options{})
 	os.MkdirAll(filepath.Join(dir, "packs"), 0o755)
-	for _, n := range []string{"bb.pack#7", "a#b", "cc.pack"} {
+	for _, n := range []string{"bb.pack#7", "a#b", "cc.pack", "main.tmp123", "main.tmp12-3x", "v1.tmpl", "x.tmp", ".lock"} {
 		os.WriteFile(filepath.Join(dir, "packs", n), []byte("x"), 0o644)
 	}
 	got, err := s.List(context.Background(), "packs/")
@@ -50,7 +51,7 @@ func TestFileListingsSkipObjectStoreStagingFiles(t *testing.T) {
 	for _, o := range got {
 		keys = append(keys, o.Key)
 	}
-	if strings.Join(keys, " ") != "packs/a#b packs/cc.pack" {
+	if strings.Join(keys, " ") != "packs/.lock packs/a#b packs/cc.pack packs/v1.tmpl packs/x.tmp" {
 		t.Fatalf("listed %v", keys)
 	}
 }

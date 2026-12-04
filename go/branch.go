@@ -18,7 +18,7 @@ var ErrExists = errors.New("pail: branch exists")
 // Init makes s a repository whose default branch is defaultBranch: it writes HEAD, as
 // `pail init` does. The branch itself starts with its first commit.
 func Init(ctx context.Context, s *store.Store, defaultBranch string) (*Repo, error) {
-	if err := ValidateBranch(defaultBranch); err != nil {
+	if err := validateNewBranch(defaultBranch); err != nil {
 		return nil, err
 	}
 	var j jsonw
@@ -39,7 +39,7 @@ func Init(ctx context.Context, s *store.Store, defaultBranch string) (*Repo, err
 // exists. Like CommitChanges it holds the write lease, so a concurrent gc does not delete a
 // commit no other branch reaches between the check that it exists and the new ref.
 func (r *Repo) CreateBranch(ctx context.Context, branch string, at Hash) error {
-	if err := ValidateBranch(branch); err != nil {
+	if err := validateNewBranch(branch); err != nil {
 		return err
 	}
 	return r.leased(ctx, func(l *lease) error {

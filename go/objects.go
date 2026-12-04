@@ -457,6 +457,20 @@ func ValidateBranch(name string) error {
 	return nil
 }
 
+// validateNewBranch checks the name of a branch about to be created. Listings of a pail
+// released before this check take every key with ".tmp" in it for a temporary file
+// (src/store.rs list_meta), so its gc does not see such a branch and deletes the commits that
+// only it reaches.
+func validateNewBranch(name string) error {
+	if err := ValidateBranch(name); err != nil {
+		return err
+	}
+	if strings.Contains(name, ".tmp") {
+		return fmt.Errorf("invalid name %q for a new branch: pail gc may not see a branch with .tmp in its name, and delete its commits", name)
+	}
+	return nil
+}
+
 // NowDate is the current time as a Git-style date, "<unix seconds> +0000". PAIL_DATE
 // ("<unix seconds> [<+zone>]") stands in for it, as in the Rust pail.
 func NowDate() string {
