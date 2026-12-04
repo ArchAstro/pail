@@ -3838,3 +3838,29 @@ fn damaged_state_files_are_named() {
     }
     assert!(pail(&a, &["status"]).contains("A f"));
 }
+
+#[test]
+fn a_damaged_commit_graph_is_rebuilt() {
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    for m in ["one", "two", "three"] {
+        write(&a.join("f"), m);
+        pail(&a, &["add", "f"]);
+        pail(&a, &["commit", "-m", m]);
+    }
+    let log = pail(&a, &["log", "--oneline"]);
+    for (name, keep) in [
+        ("commits2.idx", 100),
+        ("commits2.idx", 0),
+        ("commits2.dat", 700),
+        ("commits2.dat", 0),
+    ] {
+        let p = a.join(".pail/graph").join(name);
+        let len = std::fs::metadata(&p).unwrap().len();
+        assert!(len > keep, "{name} has {len} bytes");
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_len(keep).unwrap();
+        drop(f);
+        assert_eq!(pail(&a, &["log", "--oneline"]), log, "{name} cut to {keep}");
+    }
+}

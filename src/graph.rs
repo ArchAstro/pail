@@ -77,10 +77,26 @@ fn map(p: &Path) -> Option<Mmap> {
     unsafe { Mmap::map(&f).ok() }
 }
 
+/// Whether an index has all the rows its header tells of, and `dat` the bytes it was made from.
+fn whole(idx: &[u8], dat: usize) -> bool {
+    if idx.len() < HEADER || &idx[..8] != MAGIC {
+        return false;
+    }
+    let rows = read_u64(idx, 8).checked_mul(ENTRY as u64);
+    let gits = read_u64(idx, 16).checked_mul(GIT_ENTRY as u64);
+    let len = rows
+        .zip(gits)
+        .and_then(|(r, g)| r.checked_add(g)?.checked_add(HEADER as u64));
+    len == Some(idx.len() as u64) && read_u64(idx, 24) <= dat as u64
+}
+
 impl GraphView {
     fn open(dir: &Path) -> GraphView {
-        let idx = map(&dir.join(IDX)).filter(|m| m.len() >= HEADER && &m[..8] == MAGIC);
+        // The index first: records are only added, so `dat` holds all that an older index names.
+        let idx = map(&dir.join(IDX));
         let dat = map(&dir.join(DAT));
+        // Files cut short (a crash, a full disk) count as no graph, which is built again.
+        let idx = idx.filter(|m| whole(m, dat.as_ref().map_or(0, |d| d.len())));
         let (count, git_count, ap, ag) = match &idx {
             Some(m) => (
                 read_u64(m, 8) as usize,
@@ -140,9 +156,9 @@ impl GraphView {
     fn record(&self, h: &Hash) -> Option<&[u8]> {
         let (_, off) = self.entry(self.find(h)?);
         let dat = self.dat.as_ref()?;
-        let off = off as usize;
-        let len = read_u32(dat, off) as usize;
-        dat.get(off + REC_PREFIX..off + 4 + len)
+        let rec = dat.get(usize::try_from(off).ok()?..)?;
+        let len = read_u32(rec.get(..4)?, 0) as usize;
+        rec.get(REC_PREFIX..len.checked_add(4)?)
     }
 
     /// A commit's metadata (no change list).
