@@ -395,6 +395,14 @@ fn cut_short(full: &Path, e: std::io::Error) -> anyhow::Error {
     anyhow::Error::from(e).context(format!("writing {}", full.display()))
 }
 
+/// Fail if `changes` put a file at an unsafe path. One may go: that is how a branch is mended.
+fn check_changes(changes: &[Change]) -> Result<()> {
+    for c in changes.iter().filter(|c| c.new.is_some()) {
+        check_path(&c.path).context("refusing to check out the commit")?;
+    }
+    Ok(())
+}
+
 /// Remove a file and any directories it leaves empty. A path that isn't there, is a directory
 /// or leads out of the tree through a symlink is left alone.
 pub fn remove_disk(root: &Path, path: &str) -> Result<()> {
@@ -1616,13 +1624,14 @@ impl Worktree {
 
     /// Apply tree changes to disk and the stat cache.
     async fn apply_changes(&self, changes: &[Change]) -> Result<()> {
-        for c in changes {
-            check_path(&c.path).context("refusing to check out the commit")?;
-        }
+        check_changes(changes)?;
         let mut cache = self.load_statcache();
         let writes: Vec<Entry> = changes.iter().filter_map(|c| c.new.clone()).collect();
         for c in changes.iter().filter(|c| c.new.is_none()) {
-            remove_disk(&self.root, &c.path)?;
+            // An unsafe path that goes is only forgotten: it may be our own `.pail/config`.
+            if check_path(&c.path).is_ok() {
+                remove_disk(&self.root, &c.path)?;
+            }
             cache.remove(&c.path);
         }
         let co = Checkout::for_repo(&self.repo);
@@ -1645,6 +1654,8 @@ impl Worktree {
     /// that is already as the changes leave it is not in the way, so a sync that died half-way
     /// is finished by the next one.
     fn in_the_way(&self, st: &Status, changes: &[Change]) -> Result<Vec<String>> {
+        // First, or an unsafe path would be reported as a file to move away.
+        check_changes(changes)?;
         let unstaged: HashSet<&str> = st.unstaged.iter().map(|(p, _)| p.as_str()).collect();
         let touched: HashSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
         // Tracked, unedited files that go: what replaces them is free to.
@@ -1657,6 +1668,9 @@ impl Worktree {
         let mut out = BTreeSet::new();
         for c in changes {
             let p = c.path.as_str();
+            if c.new.is_none() && check_path(p).is_err() {
+                continue; // it is left alone
+            }
             let staged = self.stage.get(p);
             let staged_same = staged.is_none_or(|s| match (s, &c.new) {
                 (Staged::Del, None) => true,
