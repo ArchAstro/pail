@@ -3341,3 +3341,27 @@ fn damaged_cached_content_is_fetched_again() {
     damage(&body.replace("line", "lime"));
     assert_eq!(pail(&b, &["cat", "big"]), body);
 }
+
+#[test]
+fn damaged_staged_content_is_not_committed() {
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    write(&a.join("f"), "the whole content");
+    pail(&a, &["add", "f"]);
+    let snap = std::fs::read_dir(a.join(".pail/pending"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&snap, "the who").unwrap();
+    let err = pail_fails(&a, &["commit", "-m", "torn"]);
+    assert!(err.contains("damaged"), "{err}");
+    // Adding it again repairs the stage.
+    pail(&a, &["add", "f"]);
+    pail(&a, &["commit", "-m", "whole"]);
+    assert_eq!(
+        pail(&t, &["--store", &store, "cat", "f"]),
+        "the whole content"
+    );
+}
