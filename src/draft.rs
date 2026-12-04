@@ -54,7 +54,8 @@ pub fn draft_key(branch: &str, id: &str) -> String {
     format!("drafts/{branch}/{id}")
 }
 
-/// A path in a draft: relative, `/`-separated, no empty, `.` or `..` segment, not in `.pail`.
+/// A path in a draft: relative, `/`-separated, no empty, `.` or `..` segment, not in a
+/// `.pail` or `.git`.
 pub fn validate_path(path: &str) -> Result<()> {
     match crate::repo::bad_path(path) {
         Some(why) => bail!("invalid path {path:?}: it {why}"),
@@ -297,8 +298,9 @@ pub struct Edit<'r> {
 impl<'r> Edit<'r> {
     pub fn new(draft: Draft<'r>, files: Vec<FileInput>, deletes: Vec<String>) -> Result<Edit<'r>> {
         anyhow::ensure!(!files.is_empty() || !deletes.is_empty(), "nothing to edit");
-        for p in files.iter().map(|f| &f.path).chain(&deletes) {
-            validate_path(p)?;
+        // Any path may be deleted: a tree can have one from before they were checked.
+        for f in &files {
+            validate_path(&f.path)?;
         }
         Ok(Edit {
             draft,
@@ -529,7 +531,9 @@ impl<'r> Publish<'r> {
             PubPhase::Seal { seen, version } => {
                 // A change the commit would refuse must not leave the draft sealed.
                 let base_root = d.repo.root_of(seen.base).await?;
-                d.repo.check_tree(base_root, &seen.delta()).await?;
+                let delta = seen.delta();
+                d.repo.check_paths(base_root, &delta).await?;
+                d.repo.check_tree(base_root, &delta).await?;
                 let mut doc = seen;
                 doc.rev += 1;
                 doc.seals += 1;

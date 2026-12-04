@@ -918,6 +918,44 @@ async fn a_file_may_become_a_directory() {
     assert_eq!(read_back(&repo.store, "main").await.unwrap().len(), 1503);
 }
 
+/// A tree from before paths were checked can be read, changed and rid of its bad ones, and
+/// the commits that made it can be rewritten.
+#[tokio::test]
+async fn a_bad_path_that_is_there_can_be_dealt_with() {
+    let (_d, url) = bucket();
+    let repo = client(&url);
+    let c0 = commit(&repo, "main", None, &[("a", "a")]).await;
+    let bad = "b/.git/config";
+    let d = put(&repo, &[(bad, "x")]).await;
+    let old = repo
+        .write_commit(Some(c0), &d, &fields("old"))
+        .await
+        .unwrap()
+        .commit;
+    repo.create_branch("old", old).await.unwrap();
+    let c = commit(&repo, "old", Some(old), &[("c", "c")]).await;
+    read_back(&repo.store, "old").await.unwrap();
+    // Made again on another parent.
+    let onto = commit(&repo, "main", Some(c0), &[("m", "m")]).await;
+    let plan = pail::rebase::default_plan(&repo, "old", c, c0, onto)
+        .await
+        .unwrap();
+    pail::rebase::build(&repo, &plan, "T <t@example.com>", "0 +0000")
+        .await
+        .unwrap();
+    // Changed, and deleted.
+    let c = commit(&repo, "old", Some(c), &[(bad, "y")]).await;
+    let d = Delta::from([(bad.to_string(), None)]);
+    repo.commit(req("old", Some(c), d, "rid of it"))
+        .await
+        .unwrap();
+    // It is not to be added again.
+    let (now, _) = repo.read_ref("old").await.unwrap().unwrap();
+    let d = put(&repo, &[(bad, "x")]).await;
+    let r = repo.commit(req("old", Some(now), d, "again")).await;
+    r.expect_err("added again");
+}
+
 /// Paths no working copy can hold, or that would write outside it or into `.pail/`, are never
 /// stored.
 #[tokio::test]
@@ -937,6 +975,10 @@ async fn paths_that_cannot_be_checked_out_are_refused() {
         "b\0c",
         ".pail",
         ".pail/hooks/pre-commit",
+        "b/.pail/x",
+        ".git/config",
+        "b/.GIT/hooks/x",
+        ".Pail/x",
     ] {
         let d = put(&repo, &[(bad, "x")]).await;
         let r = repo.commit(req("main", Some(c0), d, "bad")).await;
