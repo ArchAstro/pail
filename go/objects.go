@@ -419,7 +419,7 @@ func DecodeRef(data []byte) (*RefValue, error) {
 type Rewrite struct {
 	Old   Hash    `json:"old"`
 	New   Hash    `json:"new"`
-	Epoch uint64  `json:"epoch"`
+	Epoch uint64  `json:"epoch,omitempty"` // missing in records older than epochs
 	Prev  *string `json:"prev,omitempty"`
 	// Op is what rewrote it: rebase, undo or reset.
 	Op   string `json:"op,omitempty"`

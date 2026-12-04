@@ -203,7 +203,7 @@ func TestDocumentsAreReadAsSerdeReadsThem(t *testing.T) {
 	good := fmt.Sprintf(`{"parent":null,"root":"%s","generation":0,"files":0,"bytes":0,"author":"a","author_date":"0 +0000","committer":"a","committer_date":"0 +0000","message":"m","meta":{"k":"v"}}`, a)
 	for old, bad := range map[string]string{
 		`"files":0,`: ``, `"author_date":"0 +0000",`: ``, `"bytes":0`: `"bytes":null`,
-		`"m"`: "\"\xff\"", `"v"`: `null`, `"a","author_date"`: `"\ud800","author_date"`,
+		`"m"`: "\"\xff\"", `"meta":{"k":"v"}`: "\"meta\":{},\"changes\":{\"\xff\":{}}", `"v"`: `null`, `"a","author_date"`: `"\ud800","author_date"`,
 	} {
 		doc := []byte(strings.Replace(good, old, bad, 1))
 		if _, err := DecodeCommit(HashOf(doc), doc); !errors.Is(err, ErrCorrupt) {
@@ -218,6 +218,19 @@ func TestDocumentsAreReadAsSerdeReadsThem(t *testing.T) {
 		if _, err := ParseChanges(fmt.Appendf(nil, `{"p":{"new":`+state+`}}`, loc)); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("location %s: %v", loc, err)
 		}
+	}
+}
+
+// A rewrite recorded before branches had epochs says only what was replaced by what.
+func TestRewriteRecordsWithoutAnEpoch(t *testing.T) {
+	r := memRepo()
+	a, b := HashOf([]byte("a")), HashOf([]byte("b"))
+	if err := r.Store.Put(t.Context(), ReflogKey("main", "1"), fmt.Appendf(nil, `{"old":"%s","new":"%s"}`, a, b)); err != nil {
+		t.Fatal(err)
+	}
+	rw, err := r.readRewrite(t.Context(), "main", "1")
+	if err != nil || rw.Old != a || rw.New != b || rw.Epoch != 0 {
+		t.Fatalf("%+v %v", rw, err)
 	}
 }
 
