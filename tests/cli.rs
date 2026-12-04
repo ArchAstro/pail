@@ -3530,3 +3530,18 @@ fn a_failed_checkout_can_be_retried() {
     assert!(!pail(&a, &["branch"]).contains("feature"));
     pail(&a, &["worktree", "add", "../wt", "-b", "feature"]);
 }
+
+/// A symlink's target is bytes: one that is not UTF-8 could be committed, and then nobody
+/// could check the branch out.
+#[test]
+fn symlink_targets_need_not_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    let target = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    std::os::unix::fs::symlink(target, a.join("l")).unwrap();
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "link"]);
+    pail(&t, &["clone", &store, "c"]);
+    assert_eq!(std::fs::read_link(t.join("c/l")).unwrap(), target);
+}

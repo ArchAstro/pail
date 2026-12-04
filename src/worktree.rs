@@ -370,8 +370,8 @@ pub fn write_disk(root: &Path, path: &str, kind: Kind, data: &[u8]) -> Result<()
     let full = prepare_path(root, path)?;
     match kind {
         Kind::Symlink => {
-            let target = std::str::from_utf8(data).context("symlink target is not UTF-8")?;
-            std::os::unix::fs::symlink(target, &full)?;
+            use std::os::unix::ffi::OsStrExt;
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), &full)?;
         }
         Kind::File | Kind::Exec => {
             std::fs::write(&full, data)?;
