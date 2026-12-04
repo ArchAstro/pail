@@ -130,13 +130,18 @@ mod imp {
 }
 
 impl Blobs {
-    /// Cached content, if present. Marks it used (at most daily) so pruning keeps it.
+    /// Cached content, if present and whole (a damaged copy is dropped, so that it is fetched
+    /// again). Marks it used (at most daily) so pruning keeps it.
     pub fn read(&self, h: &Hash) -> Option<bytes::Bytes> {
         use std::io::Read;
         let mut f = std::fs::File::open(self.path(h)).ok()?;
         let md = f.metadata().ok()?;
         let mut data = Vec::with_capacity(md.len() as usize);
         f.read_to_end(&mut data).ok()?;
+        if Hash::of(&data) != *h {
+            let _ = std::fs::remove_file(self.path(h));
+            return None;
+        }
         let day = std::time::Duration::from_secs(86400);
         if md
             .accessed()
@@ -179,6 +184,29 @@ impl Blobs {
         self.path(h).exists()
     }
 
+    /// Whether content `h` is cached with all of its `size` bytes, without reading it: a copy
+    /// cut short (a full disk, a crash) is dropped. Checkouts clone what this vouches for.
+    pub fn has_whole(&self, h: &Hash, size: u64) -> bool {
+        let p = self.path(h);
+        match std::fs::metadata(&p) {
+            Ok(md) if md.len() == size => true,
+            Ok(_) => {
+                let _ = std::fs::remove_file(&p);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// A name beside `p` that nobody else uses, to rename into place.
+    fn tmp(p: &Path) -> PathBuf {
+        p.with_extension(format!(
+            "tmp{}.{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ))
+    }
+
     /// Store content (already verified to hash to `h`). Concurrent writers are safe: each writes
     /// a private temp file and renames it into place.
     pub fn put(&self, h: &Hash, data: &[u8]) -> Result<()> {
@@ -187,30 +215,38 @@ impl Blobs {
             return Ok(());
         }
         std::fs::create_dir_all(p.parent().unwrap())?;
-        let tmp = p.with_extension(format!(
-            "tmp{}.{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        std::fs::write(&tmp, data)?;
+        let tmp = Blobs::tmp(&p);
+        if let Err(e) = std::fs::write(&tmp, data) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444))?;
         std::fs::rename(&tmp, &p)?;
         Ok(())
     }
 
-    /// Store content `h` by cloning `file`, a copy of it just written to a working tree: one
-    /// directory entry created instead of a temp file, a rename and a mode change, and the
+    /// Store content `h` by cloning `file`, a copy of it just written to a working tree: the
     /// blocks are shared like any other checkout. Falls back to writing `data` where the
-    /// filesystem can't clone.
+    /// filesystem can't clone. macOS clones in one step; Linux creates an empty file and then
+    /// fills it, so there the clone is made beside its place and renamed, or another process
+    /// (or the next one, if this one dies) would check out an empty file.
     pub fn store_clone(&self, h: &Hash, file: &Path, data: &[u8]) -> Result<()> {
         let p = self.path(h);
         if p.exists() {
             return Ok(());
         }
+        let to = if cfg!(target_vendor = "apple") {
+            p.clone()
+        } else {
+            Blobs::tmp(&p)
+        };
         for attempt in 0..2 {
-            match clone_path(file, &p) {
+            match clone_path(file, &to) {
                 Ok(true) => {
-                    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444))?;
+                    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o444))?;
+                    if to != p {
+                        std::fs::rename(&to, &p)?;
+                    }
                     return Ok(());
                 }
                 Ok(false) => return self.put(h, data),

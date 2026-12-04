@@ -2327,7 +2327,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let missing: Vec<pail::manifest::Entry> = want
                 .into_values()
-                .filter(|e| !matches!(e.loc, pail::manifest::Loc::Inline(_)) && !blobs.has(&e.hash))
+                .filter(|e| {
+                    !matches!(e.loc, pail::manifest::Loc::Inline(_))
+                        && !blobs.has_whole(&e.hash, e.size)
+                })
                 .collect();
             let total: u64 = missing.iter().map(|e| e.size).sum();
             let mut start = 0;
