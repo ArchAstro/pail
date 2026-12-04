@@ -3622,3 +3622,43 @@ fn init_leaves_an_existing_repository_alone() {
     assert!(!o.status.success());
     assert!(!t.join("other/HEAD").exists());
 }
+
+/// The default branch is remembered for reads. What writes by it must ask the store.
+#[test]
+fn a_changed_default_branch_is_respected_by_old_clones() {
+    let (_tmp, t) = temp();
+    let (store, a, b) = pair(&t);
+    pail(&b, &["switch", "-c", "feature"]);
+    write(&b.join("f"), "f");
+    pail(&b, &["add", "-A"]);
+    pail(&b, &["commit", "-m", "f"]);
+    pail(&a, &["branch", "trunk"]);
+    pail(&a, &["branch", "--default", "trunk"]);
+
+    assert_eq!(pail(&b, &["branch", "--default"]), "trunk\n");
+    let err = pail_fails(&b, &["branch", "-d", "trunk"]);
+    assert!(err.contains("default branch"), "{err}");
+    let out = pail(&b, &["land", "feature"]);
+    assert!(out.contains("onto trunk"), "{out}");
+    assert!(!pail(&t, &["--store", &store, "ls", "-r", "main"]).contains('f'));
+}
+
+#[test]
+fn branch_delete_says_what_it_did() {
+    let (_tmp, t) = temp();
+    let (store, a, _) = pair(&t);
+    pail(&a, &["switch", "-c", "here"]);
+    write(&a.join("f"), "f");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "f"]);
+    assert!(pail_fails(&a, &["branch", "-d", "here"]).contains("working copy"));
+    assert!(pail_fails(&a, &["branch", "-d", "hree"]).contains("not found"));
+    for odd in ["../HEAD", "here/../main", ""] {
+        pail_fails(&a, &["branch", "-d", odd]);
+    }
+    let tip = pail(&a, &["rev-parse", "HEAD"]);
+    pail(&a, &["switch", "main"]);
+    let out = pail(&a, &["branch", "-d", "here"]);
+    assert!(out.contains(tip.trim()), "{out}");
+    pail(&t, &["clone", &store, "again"]);
+}

@@ -1706,7 +1706,7 @@ async fn run(cli: Cli) -> Result<()> {
                     ctx.set_default_branch(&n).await?;
                     println!("default branch is now {n}");
                 }
-                None => println!("{}", ctx.default_branch().await?),
+                None => println!("{}", ctx.store_default_branch().await?),
             }
         }
         Cmd::Branch {
@@ -1717,7 +1717,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let ctx = Ctx::open(cli.store, cli.repo, ids).await?;
             if json {
-                let default = ctx.default_branch().await?;
+                let default = ctx.store_default_branch().await?;
                 let branches: Vec<_> = ctx
                     .repo
                     .list_refs()
@@ -1733,11 +1733,18 @@ async fn run(cli: Cli) -> Result<()> {
             }
             match name {
                 Some(n) if delete => {
-                    if ctx.default_branch().await? == n {
+                    pail::objects::validate_branch(&n)?;
+                    if ctx.store_default_branch().await? == n {
                         bail!("{n} is the default branch; make another the default first");
                     }
+                    if ctx.worktree.is_some() && ctx.branch().await? == n {
+                        bail!("{n} is this working copy's branch; switch to another first");
+                    }
+                    let Some((tip, _)) = ctx.repo.read_ref(&n).await? else {
+                        bail!("branch {n} not found");
+                    };
                     ctx.repo.delete_branch(&n).await?;
-                    println!("deleted {n}");
+                    println!("deleted {n} (was {})", tip.hex());
                 }
                 Some(n) => {
                     let base = ctx.head().await?.context("nothing to branch from")?;
@@ -1861,7 +1868,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let onto = match onto {
                 Some(o) => o,
-                None => ctx.default_branch().await?.to_string(),
+                None => ctx.store_default_branch().await?,
             };
             let hooks = ctx_hooks(&ctx).with_env("BRANCH", onto.clone());
             let pre_publish = publish_hook(&hooks, "land");
@@ -1925,7 +1932,7 @@ async fn run(cli: Cli) -> Result<()> {
             let ctx = Ctx::open(cli.store, cli.repo, ids).await?;
             let onto = match onto {
                 Some(o) => o,
-                None => ctx.default_branch().await?.to_string(),
+                None => ctx.store_default_branch().await?,
             };
             let repo = &ctx.repo;
             let (src, _) = repo
@@ -2675,7 +2682,7 @@ async fn rebase(ctx: &Ctx, a: RebaseArgs) -> Result<()> {
         (None, Some(p)) => p.branch.clone(),
         (None, None) => ctx.branch().await?.to_string(),
     };
-    let default = ctx.default_branch().await?.to_string();
+    let default = ctx.store_default_branch().await?;
     let publishes = !a.print_plan && !a.dry_run;
     if branch == default && !a.rewrite_default && publishes {
         bail!(
