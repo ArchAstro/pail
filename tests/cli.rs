@@ -3313,3 +3313,31 @@ fn put_refuses_trees_nobody_can_check_out() {
     pail(&a, &["sync"]);
     assert_eq!(read(&a.join("f/under")), "x");
 }
+
+/// The content cache is a cache: a damaged copy is fetched again, never checked out.
+#[test]
+fn damaged_cached_content_is_fetched_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, t) = temp();
+    let (_, a, b) = pair(&t);
+    let body = "line\n".repeat(2000);
+    write(&a.join("big"), &body);
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "big"]);
+    pail(&b, &["sync"]);
+    let blob = blob_path(&b.join(".pail"), body.as_bytes());
+    let damage = |data: &str| {
+        std::fs::set_permissions(&blob, PermissionsExt::from_mode(0o644)).unwrap();
+        std::fs::write(&blob, data).unwrap();
+    };
+    // An empty copy is what a process killed between creating and filling it left.
+    damage("");
+    pail(&b, &["worktree", "add", "../wt"]);
+    assert_eq!(read(&t.join("wt/big")), body);
+    damage("");
+    std::fs::remove_file(b.join("big")).unwrap();
+    pail(&b, &["restore", "big"]);
+    assert_eq!(read(&b.join("big")), body);
+    damage(&body.replace("line", "lime"));
+    assert_eq!(pail(&b, &["cat", "big"]), body);
+}

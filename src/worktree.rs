@@ -418,7 +418,9 @@ impl Checkout {
             groups.entry(e.hash).or_default().push(e);
         }
         let (cached, missing): (Vec<_>, Vec<_>) =
-            groups.into_iter().partition(|(h, _)| blobs.has(h));
+            groups
+                .into_iter()
+                .partition(|(h, v)| blobs.has_whole(h, v[0].size));
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(16);
