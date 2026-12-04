@@ -572,6 +572,34 @@ func TestIntentsThatDoNotLand(t *testing.T) {
 	}
 }
 
+// Another writer's intent has a base this client cannot read: its commit is over MaxObject, or
+// corrupt. The client's own change lands all the same.
+func TestAnIntentWhoseBaseIsUnreadableStopsNoOne(t *testing.T) {
+	b := newTestBucket(t)
+	r := b.repo(nil)
+	fields := testFields
+	fields.Message = strings.Repeat("long ", 50_000)
+	big, err := r.CommitChanges(t.Context(), "main", Hash{}, nil, fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := mustCommit(t, r, "main", big, edit("a", "a"))
+	corrupt := HashOf([]byte("corrupt"))
+	if err := r.Store.Put(t.Context(), CommitKey(corrupt), []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	for i, at := range []Hash{big, corrupt} {
+		delta, _, _ := prepareFiles(edit("theirs", "x"), nil)
+		b.putIntent(t, "main", &intent{id: b.intentID(i), base: at, delta: delta})
+	}
+	capped := b.repo(nil)
+	capped.MaxObject = 100_000
+	id := mustCommit(t, capped, "main", base, edit("mine", "mine"))
+	if got := files(t, capped, id); len(got) != 2 || got["mine"] != "mine" {
+		t.Fatalf("files %v", keys(got))
+	}
+}
+
 // Intents of a deleted branch do not stand in the way of a new one of its name.
 func TestCreatingABranchIgnoresOldIntents(t *testing.T) {
 	b := newTestBucket(t)
