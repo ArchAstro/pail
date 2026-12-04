@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"lukechampine.com/blake3"
 )
@@ -53,10 +54,44 @@ func localVersion(data []byte) Version {
 }
 
 func notFound(err error) error {
-	if errors.Is(err, fs.ErrNotExist) {
+	// "a/b" below an object "a" does not exist either.
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return ErrNotFound
 	}
 	return err
+}
+
+// open opens the object at p. A directory, left when the objects below it are gone or not, is
+// no object.
+func open(p string) (*os.File, fs.FileInfo, error) {
+	fh, err := os.Open(p)
+	if err != nil {
+		return nil, nil, notFound(err)
+	}
+	st, err := fh.Stat()
+	if err == nil && st.IsDir() {
+		err = ErrNotFound
+	}
+	if err != nil {
+		fh.Close()
+		return nil, nil, err
+	}
+	return fh, st, nil
+}
+
+// clearDirs removes the empty directories at and below p, such as a branch a/b leaves at a.
+// What is not empty stays.
+func clearDirs(p string) {
+	entries, err := os.ReadDir(p)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			clearDirs(filepath.Join(p, e.Name()))
+		}
+	}
+	os.Remove(p)
 }
 
 func (f *File) Get(_ context.Context, key string, max int64) ([]byte, Version, error) {
@@ -64,9 +99,9 @@ func (f *File) Get(_ context.Context, key string, max int64) ([]byte, Version, e
 	if err != nil {
 		return nil, Version{}, err
 	}
-	fh, err := os.Open(p)
+	fh, _, err := open(p)
 	if err != nil {
-		return nil, Version{}, notFound(err)
+		return nil, Version{}, err
 	}
 	defer fh.Close()
 	data, err := readMax(fh, max)
@@ -81,15 +116,11 @@ func (f *File) GetRange(_ context.Context, key string, off, length int64) ([]byt
 	if err != nil {
 		return nil, 0, err
 	}
-	fh, err := os.Open(p)
-	if err != nil {
-		return nil, 0, notFound(err)
-	}
-	defer fh.Close()
-	st, err := fh.Stat()
+	fh, st, err := open(p)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer fh.Close()
 	size := st.Size()
 	if off < 0 || off > size {
 		return nil, size, ErrRange
@@ -113,6 +144,9 @@ func (f *File) Head(_ context.Context, key string) (ObjInfo, error) {
 	st, err := os.Stat(p)
 	if err != nil {
 		return ObjInfo{}, notFound(err)
+	}
+	if st.IsDir() {
+		return ObjInfo{}, ErrNotFound
 	}
 	return f.info(key, st), nil
 }
@@ -217,6 +251,12 @@ func (f *File) create(p string, data []byte) (Version, error) {
 	}
 	defer unlock()
 	err = os.Link(tmp, p)
+	if st, serr := os.Lstat(p); err != nil && serr == nil && st.IsDir() {
+		clearDirs(p)
+		if err = os.Link(tmp, p); errors.Is(err, fs.ErrExist) {
+			return Version{}, fmt.Errorf("%s: a file store cannot hold an object and others below its name", p)
+		}
+	}
 	if err != nil && !errors.Is(err, fs.ErrExist) {
 		return Version{}, err
 	}
