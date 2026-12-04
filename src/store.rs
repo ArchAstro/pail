@@ -513,8 +513,13 @@ impl Store {
     pub async fn delete(&self, key: &str) -> Result<()> {
         let _trace = Trace::start("delete", key);
         if let Some(root) = &self.local_root {
-            let _ = std::fs::remove_file(root.join(key));
-            return Ok(());
+            return match std::fs::remove_file(root.join(key)) {
+                Ok(()) => Ok(()),
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Ok(()),
+                    _ => Err(e).with_context(|| format!("delete {key}")),
+                },
+            };
         }
         match self.inner.delete(&self.path(key)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),

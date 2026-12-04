@@ -459,6 +459,27 @@ async fn a_listing_not_found_is_not_an_empty_one() {
     r.expect_err("gc took a failed listing for an empty one");
 }
 
+/// A delete that failed is reported: gc said it had deleted objects that are still there, and
+/// `pail branch -d` a branch.
+#[tokio::test]
+async fn a_failed_local_delete_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, url) = bucket();
+    let repo = client(&url);
+    commit(&repo, "main", None, &[("a", "a")]).await;
+    let refs = d.path().join("bucket/refs");
+    let mode = |m| std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let root = std::fs::write(refs.join("probe"), "").is_ok();
+    let r = repo.delete_branch("main").await;
+    mode(0o755);
+    if !root {
+        r.expect_err("nothing was deleted");
+    }
+    repo.delete_branch("main").await.unwrap();
+    repo.delete_branch("main").await.expect("gone is gone");
+}
+
 // ---------- leases and clocks ----------
 
 /// A clock whose wall time is off, and whose monotonic time a test can move.
