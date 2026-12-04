@@ -290,8 +290,11 @@ impl Blobs {
         if clone_path(&src, dst)? {
             stats.add(true, size);
         } else {
-            std::fs::copy(&src, dst)
-                .with_context(|| format!("copying blob to {}", dst.display()))?;
+            if let Err(e) = std::fs::copy(&src, dst) {
+                // Half a file would pass for the user's own.
+                let _ = std::fs::remove_file(dst);
+                return Err(e).with_context(|| format!("copying blob to {}", dst.display()));
+            }
             stats.add(false, size);
         }
         Ok(())

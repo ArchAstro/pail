@@ -3028,6 +3028,30 @@ fn an_interrupted_sync_is_finished_by_the_next() {
     assert!(pail(&b, &["status"]).contains("clean"));
 }
 
+/// A file that a full disk cut short is not mistaken for the user's own by the next sync.
+#[test]
+fn a_sync_that_ran_out_of_space_can_be_repeated() {
+    let (_tmp, t) = temp();
+    let (_, a, b) = pair(&t);
+    let big: String = (0..100_000).map(|i| format!("{i}\n")).collect();
+    write(&a.join("big"), &big);
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "big"]);
+    // A file size limit stands in for the full disk.
+    let o = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 200; exec \"$0\" sync"])
+        .arg(env!("CARGO_BIN_EXE_pail"))
+        .current_dir(&b)
+        .env("PAIL_CONFIG_GLOBAL", global_config())
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("big"), "{o:?}");
+    pail(&b, &["sync"]);
+    assert_eq!(read(&b.join("big")), big);
+    assert!(pail(&b, &["status"]).contains("clean"));
+}
+
 /// A commit replayed onto others' work brings their files in, but not over local edits.
 #[test]
 fn a_replayed_commit_keeps_unstaged_edits() {
