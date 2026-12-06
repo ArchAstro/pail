@@ -1,0 +1,234 @@
+{
+  "about": "Which files a pail working copy keeps. Each case is a working copy: files (path to contents), symlinks (path to target) and the files and symlinks that pail keeps, sorted. tests/cli.rs runs the pail CLI on each case and go/ignore_test.go runs pail.WalkWorkingCopy; both must keep exactly these.",
+  "cases": [
+    {
+      "name": "gitignore patterns",
+      "files": {
+        ".gitignore": "# a comment\n*.log\nbuild/\n/top.txt\ndocs/*.tmp\na/b.txt\n\\#hash\n\\!bang\n[abc].o\n?.q\n*.{bak,orig}\ntrailing.txt   \ncache/**\n**/gen/*.go\nx/**/z\n!keep.log\n",
+        "app.log": "",
+        "keep.log": "",
+        "sub/x.log": "",
+        "sub/keep.log": "",
+        "build/out.bin": "",
+        "docs/build": "",
+        "top.txt": "",
+        "sub/top.txt": "",
+        "docs/a.tmp": "",
+        "docs/deep/a.tmp": "",
+        "sub/docs/a.tmp": "",
+        "a/b.txt": "",
+        "sub/a/b.txt": "",
+        "#hash": "",
+        "!bang": "",
+        "a.o": "",
+        "d.o": "",
+        "x.q": "",
+        "xy.q": "",
+        "f.bak": "",
+        "f.orig": "",
+        "f.txt": "",
+        "trailing.txt": "",
+        "cache/one": "",
+        "cache/deep/two": "",
+        "src/gen/a.go": "",
+        "gen/b.go": "",
+        "src/gen/sub/c.go": "",
+        "x/z": "",
+        "x/m/z": "",
+        "x/m/y": ""
+      },
+      "keep": [
+        ".gitignore",
+        "d.o",
+        "docs/build",
+        "docs/deep/a.tmp",
+        "f.txt",
+        "keep.log",
+        "src/gen/sub/c.go",
+        "sub/a/b.txt",
+        "sub/docs/a.tmp",
+        "sub/keep.log",
+        "sub/top.txt",
+        "x/m/y",
+        "xy.q"
+      ]
+    },
+    {
+      "name": "negation cannot reach into an ignored directory",
+      "files": {
+        ".gitignore": "logs/\n!logs/important.log\n/data/*\n!/data/keep/\nout/*\n!out/keep\n",
+        "logs/a.log": "",
+        "logs/important.log": "",
+        "data/x": "",
+        "data/keep/y": "",
+        "data/keep/z": "",
+        "out/a": "",
+        "out/keep": ""
+      },
+      "keep": [
+        ".gitignore",
+        "data/keep/y",
+        "data/keep/z",
+        "out/keep"
+      ]
+    },
+    {
+      "name": "nested ignore files: the nearest match decides",
+      "files": {
+        ".gitignore": "*.txt\n",
+        "a.txt": "",
+        "a.md": "",
+        "local.dat": "",
+        "other/keep.txt": "",
+        "sub/.gitignore": "!keep.txt\n*.md\n",
+        "sub/keep.txt": "",
+        "sub/other.txt": "",
+        "sub/x.md": "",
+        "sub/deeper/.gitignore": "!*.md\n",
+        "sub/deeper/y.md": "",
+        "sub/deeper/keep.txt": "",
+        "sub/deeper/z.txt": "",
+        "sub/deeper/.git/info/exclude": "local.dat\n",
+        "sub/deeper/local.dat": ""
+      },
+      "keep": [
+        ".gitignore",
+        "a.md",
+        "local.dat",
+        "sub/.gitignore",
+        "sub/deeper/.gitignore",
+        "sub/deeper/keep.txt",
+        "sub/deeper/y.md",
+        "sub/keep.txt"
+      ]
+    },
+    {
+      "name": ".pailignore ranks over .ignore, which ranks over .gitignore",
+      "files": {
+        ".gitignore": "*.env\n!x.dat\n",
+        ".ignore": "*.tmp\n!x.env\n",
+        ".pailignore": "!local.env\n*.dat\nsecrets/\n",
+        "prod.env": "",
+        "local.env": "",
+        "x.env": "",
+        "x.dat": "",
+        "y.tmp": "",
+        "secrets/key": "",
+        "plain": "",
+        "sub/.gitignore": "!prod.env\n",
+        "sub/prod.env": "",
+        "sub/.pailignore": "!*.dat\n",
+        "sub/y.dat": ""
+      },
+      "keep": [
+        ".gitignore",
+        ".ignore",
+        ".pailignore",
+        "local.env",
+        "plain",
+        "sub/.gitignore",
+        "sub/.pailignore",
+        "sub/prod.env",
+        "sub/y.dat",
+        "x.env"
+      ]
+    },
+    {
+      "name": "hidden files stay; .git and .pail go; .git/info/exclude applies",
+      "files": {
+        ".env.example": "",
+        ".github/workflows/ci.yml": "",
+        ".git/info/exclude": "*.secret\n",
+        ".git/HEAD": "ref: refs/heads/main\n",
+        "a.secret": "",
+        "sub/b.secret": "",
+        "sub/c": "",
+        "sub/.pail/x": "",
+        "sub/.git": "gitdir: ../elsewhere\n"
+      },
+      "keep": [
+        ".env.example",
+        ".github/workflows/ci.yml",
+        "sub/c"
+      ]
+    },
+    {
+      "name": "line endings, escapes and invalid lines",
+      "files": {
+        ".gitignore": "﻿*.crlf\r\nfoo\\ \r\n[z-a]\nbad\\\n{a,b\n}x\n[abc\n*.UP\n*.later\n",
+        "a.crlf": "",
+        "foo ": "",
+        "foo": "",
+        "[abc": "",
+        "a.up": "",
+        "z.later": "",
+        "b.txt": ""
+      },
+      "keep": [
+        ".gitignore",
+        "a.up",
+        "b.txt",
+        "foo"
+      ]
+    },
+    {
+      "name": "doublestar",
+      "files": {
+        ".gitignore": "**/tmp\nfoo/**\na**b\n/**/rooted.txt\n",
+        "tmp": "",
+        "x/tmp/y": "",
+        "foo/bar": "",
+        "foo/x/y": "",
+        "axxb": "",
+        "ab": "",
+        "rooted.txt": "",
+        "d/rooted.txt": "",
+        "other.txt": ""
+      },
+      "keep": [
+        ".gitignore",
+        "other.txt"
+      ]
+    },
+    {
+      "name": "a bare ! keeps everything",
+      "files": {
+        ".gitignore": "*.x\n!\n",
+        "a.x": ""
+      },
+      "keep": [
+        ".gitignore",
+        "a.x"
+      ]
+    },
+    {
+      "name": "a ? matches one byte, not one character",
+      "files": {
+        ".gitignore": "caf?\nna??ve\n",
+        "cafe": "",
+        "café": "",
+        "naïve": ""
+      },
+      "keep": [
+        ".gitignore",
+        "café"
+      ]
+    },
+    {
+      "name": "symlinks are not followed",
+      "files": {
+        ".gitignore": "linkdir/\n*.log\n",
+        "real/f": ""
+      },
+      "symlinks": {
+        "linkdir": "real",
+        "lnk.log": "nowhere"
+      },
+      "keep": [
+        ".gitignore",
+        "linkdir",
+        "real/f"
+      ]
+    }
+  ]
+}

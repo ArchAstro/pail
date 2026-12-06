@@ -21,6 +21,13 @@ hold a write lease, so gc deletes nothing they use, and wait up to `Repo.LeaseWa
 that is already running (`ErrGCRunning`). Writers that contend for a branch publish intents,
 and whoever wins the next swap lands everyone's, in either language.
 
+`WalkWorkingCopy(root, fn)` lists a directory's files the way the CLI's `status` and `add -A`
+see a working copy: it skips what `.pailignore`, `.ignore`, `.gitignore` and
+`.git/info/exclude` ignore, and `.git` and `.pail`. A Go writer that commits a directory walks
+it with this, so it commits what the CLI would. The one difference: the CLI also reads the
+user's global Git excludes file, and Go reads none. The rules are in the README's "Ignored
+files".
+
 Not ported yet: rewrites, landing stacks, gc and drafts.
 
 ```go
@@ -49,6 +56,9 @@ do not trust.
   scenarios of `verify/scenarios.qnt`, one store request at a time, and compares the bucket
   and every writer with the model after each step. The model plays what Go does not have (gc,
   rewrites, landing); `verify/README.md` ("The Go writer") lists what that leaves unchecked.
+- **Ignored files.** `ignore_test.go` walks every case of `../tests/ignore_conformance.json`,
+  which `tests/cli.rs` also runs through the CLI, and compares `WalkWorkingCopy` with the CLI
+  (`PAIL_BIN`) on 200 random trees and rule files.
 - **Branch policy.** `policy/policy_refinement_test.go` runs `Parse`, `Decide` and
   `RequestOp` through `verify/policy_scenarios.qnt`, as `tests/policy_refinement.rs` does
   for Rust.
