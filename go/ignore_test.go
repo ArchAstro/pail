@@ -272,6 +272,10 @@ func TestIgnoreLineSyntax(t *testing.T) {
 		{"{a,b/c}", "b/c", false, matchIgnore},
 		{"\\*", "*", false, matchIgnore},
 		{"\\*", "x", false, matchNone},
+		// globset sets dot_matches_new_line: "**" crosses a newline in a name.
+		{"build", "x\ny/build", true, matchIgnore},
+		{"/**/z.log", "p\nq/r/z.log", false, matchIgnore},
+		{"a/**", "a/x\ny", false, matchIgnore},
 	} {
 		f := parseIgnore([]byte(c.line + "\n"))
 		if got := f.match(c.path, c.dir); got != c.want {

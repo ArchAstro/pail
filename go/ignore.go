@@ -28,7 +28,9 @@ import (
 //   - Symlinks are not followed.
 //
 // The CLI also reads the user's global Git excludes file (core.excludesFile); a Go host has no
-// such user, so WalkWorkingCopy does not. tests/ignore_conformance.json holds cases that both
+// such user, so WalkWorkingCopy does not. And the CLI drops a whole ignore file whose patterns
+// exceed its regex limits (more than 250 nested {…} groups, or about 10 MiB of compiled
+// patterns), where Go applies it. tests/ignore_conformance.json holds cases that both
 // languages check.
 
 // ignoreKinds are the per-directory ignore files in the order they rank.
@@ -512,10 +514,11 @@ func (p *globParser) parseClass() error {
 
 // globRegexp is globset's regex for the tokens with literal_separator: "*" and "?" stop at "/".
 // globset matches bytes; this regexp runs over latin1(path), one rune per byte, so "?" matches
-// one byte here too.
+// one byte here too. globset compiles with dot_matches_new_line, hence (?s): "**" crosses a
+// newline in a file name.
 func globRegexp(toks []globToken) string {
 	var b strings.Builder
-	b.WriteString("^")
+	b.WriteString("(?s)^")
 	if len(toks) == 1 && toks[0].kind == tokRecursivePrefix {
 		b.WriteString(".*$")
 		return b.String()

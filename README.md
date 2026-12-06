@@ -170,7 +170,8 @@ If they overlap, the commit stops with a conflict.
    switch never delete or overwrite an ignored file; they stop if one is in the way.
 
 The Go library's `WalkWorkingCopy` applies the same rules, minus the global excludes file, so
-a Go service commits what the CLI would. `tests/ignore_conformance.json` lists cases (trees,
+a Go service commits what the CLI would. (One more difference: the CLI drops an ignore file
+whose patterns are too large for its regex engine, such as 250 nested `{…}`; Go applies it.) `tests/ignore_conformance.json` lists cases (trees,
 rules and the files kept) that `tests/cli.rs` runs through the CLI and `go/ignore_test.go`
 through Go; the Go tests also compare the two on random rules.
 
