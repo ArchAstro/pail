@@ -3725,6 +3725,68 @@ fn ignore_rules_above_the_working_copy_do_not_apply() {
     assert_eq!(pail(&a, &["diff", "--staged"]), "A f\n");
 }
 
+/// What a working copy keeps, case by case from tests/ignore_conformance.json. go/ignore_test.go
+/// checks the Go library's WalkWorkingCopy against the same cases, so the two cannot drift.
+#[test]
+fn ignore_rules_match_the_shared_conformance_cases() {
+    let cases: serde_json::Value = serde_json::from_str(&read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ignore_conformance.json"),
+    ))
+    .unwrap();
+    for case in cases["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let (_tmp, t) = temp();
+        // No global excludes file (core.excludesFile): the cases are about the working copy's
+        // own rules, and a Go host has no user to read one for.
+        let home = t.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let out = cmd(dir, args)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+                .output()
+                .unwrap();
+            let s = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(
+                out.status.success(),
+                "{name}: pail {args:?}: {s}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            s
+        };
+        let store = format!("file://{}", t.join("bucket").display());
+        run(&t, &["init", &store]);
+        run(&t, &["clone", &store, "wc"]);
+        let wc = t.join("wc");
+        for (p, data) in case["files"].as_object().unwrap() {
+            write(&wc.join(p), data.as_str().unwrap());
+        }
+        for (p, target) in case["symlinks"].as_object().into_iter().flatten() {
+            let link = wc.join(p);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target.as_str().unwrap(), link).unwrap();
+        }
+        run(&wc, &["add", "-A"]);
+        let staged = run(&wc, &["diff", "--staged"]);
+        let mut kept: Vec<&str> = staged
+            .lines()
+            .map(|l| {
+                l.strip_prefix("A ")
+                    .unwrap_or_else(|| panic!("{name}: {l}"))
+            })
+            .collect();
+        kept.sort();
+        let want: Vec<&str> = case["keep"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        assert_eq!(kept, want, "{name}");
+    }
+}
+
 #[test]
 fn init_leaves_an_existing_repository_alone() {
     let (_tmp, t) = temp();

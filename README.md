@@ -151,6 +151,29 @@ pail --repo repo.pail log --oneline               # or cd repo.pail; or PAIL_DIR
 A commit that loses the CAS race is replayed on the new head when the paths don't overlap.
 If they overlap, the commit stops with a conflict.
 
+### Ignored files
+
+`status`, `add -A` and `commit -a` skip ignored files, with Git's syntax and a few differences:
+
+1. Rules come from `.pailignore`, `.ignore` and `.gitignore` in any directory of the working
+   copy, from `.git/info/exclude` beside a `.git`, and from your global Git excludes file
+   (`core.excludesFile`). No `.git` is needed, and no file above the working copy applies.
+2. For each kind of file, the nearest directory whose rules match decides; within a file the
+   last matching line does (`!` keeps). Then `.pailignore` outranks `.ignore`, which outranks
+   `.gitignore`, then `.git/info/exclude`, then the global file: `!.env.local` in a
+   `.pailignore` keeps a file that `.gitignore` ignores.
+3. A directory that is ignored is not entered, so no `!` line keeps a file inside it.
+4. `.git` and `.pail` are skipped everywhere. Other hidden files are not. Symlinks are not
+   followed.
+5. Patterns also take `{a,b}` alternatives, and `?` matches one byte, not one character.
+6. A file the base commit tracks stays tracked when a rule ignores it, as in Git. Sync and
+   switch never delete or overwrite an ignored file; they stop if one is in the way.
+
+The Go library's `WalkWorkingCopy` applies the same rules, minus the global excludes file, so
+a Go service commits what the CLI would. `tests/ignore_conformance.json` lists cases (trees,
+rules and the files kept) that `tests/cli.rs` runs through the CLI and `go/ignore_test.go`
+through Go; the Go tests also compare the two on random rules.
+
 Help, agents and completion:
 
 1. `pail --help` groups the commands; `pail help <command>` (or `<command> --help`) gives
