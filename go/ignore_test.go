@@ -169,7 +169,7 @@ func TestWalkWorkingCopyAgreesWithTheCLIOnRandomRules(t *testing.T) {
 		writeTree(t, wc, files, nil)
 		run(wc, "add", "-A")
 		cli := []string{}
-		for _, l := range strings.Split(run(wc, "diff", "--staged"), "\n") {
+		for _, l := range strings.Split(run(wc, "diff", "--staged", "--name-status"), "\n") {
 			if p, ok := strings.CutPrefix(l, "A "); ok {
 				cli = append(cli, p)
 			}

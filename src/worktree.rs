@@ -1247,6 +1247,110 @@ impl Worktree {
         Ok(st)
     }
 
+    /// What is not committed yet, as changes from the base commit with every content they
+    /// name, ready for a patch. `stage_only` compares the base with the stage (`diff
+    /// --staged`); otherwise the base with the disk, staged or not (`git diff HEAD`), with
+    /// untracked files as additions when `untracked` is set. Without `contents` only the
+    /// changes come back (no reads), for path listings.
+    pub async fn uncommitted(
+        &self,
+        stage_only: bool,
+        untracked: bool,
+        contents: bool,
+    ) -> Result<(Vec<Change>, HashMap<Hash, Bytes>)> {
+        let base = self.base_entries().await?;
+        let pending = dot(&self.root).join("pending");
+        let mut data: HashMap<Hash, Bytes> = HashMap::new();
+        let mut changes = vec![];
+        if stage_only {
+            for (p, s) in &self.stage {
+                let new = match s {
+                    Staged::Del => None,
+                    Staged::Put { kind, size, hash } => {
+                        if contents {
+                            let bytes = read_pending(&pending, hash).with_context(|| {
+                                format!("{p}: staged content {} is missing", hash.short())
+                            })?;
+                            data.insert(*hash, Bytes::from(bytes));
+                        }
+                        Some(Entry {
+                            path: p.clone(),
+                            kind: (*kind).into(),
+                            size: *size,
+                            hash: *hash,
+                            loc: Loc::Unresolved,
+                        })
+                    }
+                };
+                changes.push(Change {
+                    path: p.clone(),
+                    old: base.get(p).cloned(),
+                    new,
+                });
+            }
+        } else {
+            let index = self.index_view(&base);
+            let Scan { files: disk, .. } = self.scan(index.keys().cloned())?;
+            let mut paths: BTreeSet<&String> = base.keys().chain(index.keys()).collect();
+            if untracked {
+                paths.extend(disk.keys());
+            }
+            for p in paths {
+                let old = base.get(p);
+                let new = match disk.get(p) {
+                    Some(d) if old.is_some_and(|e| e.kind == d.kind && e.hash == d.hash) => {
+                        continue;
+                    }
+                    Some(d) if !contents => Some(Entry {
+                        path: p.clone(),
+                        kind: d.kind,
+                        size: d.size,
+                        hash: d.hash,
+                        loc: Loc::Unresolved,
+                    }),
+                    Some(_) => {
+                        // Read once: a file being written while we look is shown as read.
+                        match read_disk(&self.root.join(p))? {
+                            Some((kind, bytes)) => {
+                                let hash = Hash::of(&bytes);
+                                let size = bytes.len() as u64;
+                                data.insert(hash, Bytes::from(bytes));
+                                Some(Entry {
+                                    path: p.clone(),
+                                    kind,
+                                    size,
+                                    hash,
+                                    loc: Loc::Unresolved,
+                                })
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                };
+                if old.is_none() && new.is_none() {
+                    continue;
+                }
+                changes.push(Change {
+                    path: p.clone(),
+                    old: old.cloned(),
+                    new,
+                });
+            }
+        }
+        if !contents {
+            return Ok((changes, data));
+        }
+        let olds: Vec<Entry> = changes
+            .iter()
+            .filter_map(|c| c.old.clone())
+            .filter(|e| !data.contains_key(&e.hash))
+            .collect();
+        let read = self.repo.read_files(&olds).await?;
+        data.extend(olds.iter().map(|e| e.hash).zip(read));
+        Ok((changes, data))
+    }
+
     /// Repo-relative paths selected by user arguments (files or directory prefixes).
     pub fn resolve(&self, cwd: &Path, args: &[String]) -> Result<Vec<String>> {
         let mut out = vec![];

@@ -617,6 +617,17 @@ impl<'a> DiffPrinter<'a> {
                 .collect()
         };
         let data = self.load(s.commit.parent, &needed).await?;
+        self.print_loaded(changes, &data, out)
+    }
+
+    /// Print changes whose contents `data` already holds (by content hash): the working copy
+    /// and the stage, which no commit names.
+    pub fn print_loaded(
+        &self,
+        changes: &[Change],
+        data: &HashMap<Hash, Bytes>,
+        out: &mut dyn Write,
+    ) -> Result<()> {
         let pairs = if self.o.renames {
             self.pairs(changes, &data)
         } else {

@@ -208,9 +208,12 @@ documentation applies. --ids git prints the Git ids of commits mirrored from Git
 
 pub const DIFF: &str = "\
 Examples:
-  pail diff                                # what HEAD changed against its parent
-  pail diff main feature
-  pail diff --staged                       # A|M|D <path> for the stage
+  pail diff                                # uncommitted changes, line by line (base → disk)
+  pail diff --untracked                    # plus new files: what `add -A` + commit would publish
+  pail diff --staged                       # the stage against the base
+  pail diff HEAD                           # what the last commit changed
+  pail diff main feature --stat
+  pail diff --name-status                  # A|M|D <path> per changed path
   pail diff --staged --name-only -z --diff-filter=AM   # for hooks: added or modified, NUL-separated";
 
 pub const LS: &str = "\

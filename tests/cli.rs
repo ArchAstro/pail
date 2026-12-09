@@ -3597,7 +3597,12 @@ fn commands_at_once_in_one_working_copy() {
         let o = c.wait_with_output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
-    assert_eq!(pail(&a, &["diff", "--staged"]).lines().count(), n);
+    assert_eq!(
+        pail(&a, &["diff", "--staged", "--name-status"])
+            .lines()
+            .count(),
+        n
+    );
 
     // Staged while a commit is under way: in that commit or still staged, not forgotten.
     let hooks = a.join(".pail/hooks");
@@ -3609,7 +3614,10 @@ fn commands_at_once_in_one_working_copy() {
     write(&a.join("later"), "staged meanwhile");
     pail(&a, &["add", "later"]);
     assert!(commit.wait_with_output().unwrap().status.success());
-    assert_eq!(pail(&a, &["diff", "--staged"]), "A later\n");
+    assert_eq!(
+        pail(&a, &["diff", "--staged", "--name-status"]),
+        "A later\n"
+    );
     assert!(!pail(&t, &["--store", &store, "ls", "-r"]).contains("later"));
 }
 
@@ -3722,7 +3730,83 @@ fn ignore_rules_above_the_working_copy_do_not_apply() {
     write(&a.join("f"), "f");
     assert!(pail(&a, &["status"]).contains("? f"));
     pail(&a, &["add", "-A"]);
-    assert_eq!(pail(&a, &["diff", "--staged"]), "A f\n");
+    assert_eq!(pail(&a, &["diff", "--staged", "--name-status"]), "A f\n");
+}
+
+/// `pail diff` with no revision shows the work not yet committed as a Git patch, line by line,
+/// the way a pull request page does; `--staged`, `--untracked` and `<rev>` pick what to compare.
+#[test]
+fn diff_shows_uncommitted_work_line_by_line() {
+    // A published commit with two files.
+    let (_tmp, t) = temp();
+    let (_, a, _) = pair(&t);
+    write(&a.join("a.txt"), "one\ntwo\nthree\n");
+    write(&a.join("old.txt"), "gone soon\n");
+    pail(&a, &["add", "-A"]);
+    pail(&a, &["commit", "-m", "base"]);
+    assert_eq!(pail(&a, &["diff"]), "", "a clean working copy has no diff");
+
+    // Edit one file, delete one, create one: the patch shows the tracked changes, not the
+    // untracked file (as `git diff`).
+    write(&a.join("a.txt"), "one\nTWO\nthree\n");
+    std::fs::remove_file(a.join("old.txt")).unwrap();
+    write(&a.join("new.txt"), "brand new\n");
+    let modified = "\
+diff --git a/a.txt b/a.txt
+index 4cb29ea..ddc897f 100644
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+";
+    let deleted = "\
+diff --git a/old.txt b/old.txt
+deleted file mode 100644
+index 3d3f933..0000000
+--- a/old.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-gone soon
+";
+    assert_eq!(pail(&a, &["diff"]), format!("{modified}{deleted}"));
+
+    // --untracked adds what `add -A && commit` would also publish.
+    let untracked = pail(&a, &["diff", "--untracked"]);
+    assert!(
+        untracked.contains("diff --git a/new.txt b/new.txt\nnew file mode 100644\n")
+            && untracked.contains("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+brand new\n"),
+        "{untracked}"
+    );
+    assert_eq!(
+        pail(&a, &["diff", "--untracked", "--name-status"]),
+        "M a.txt\nA new.txt\nD old.txt\n"
+    );
+
+    // Stage the edit, then change the file again: --staged shows only what was added; the
+    // plain diff shows the base against the disk, both edits.
+    pail(&a, &["add", "a.txt"]);
+    write(&a.join("a.txt"), "one\nTWO\nTHREE\n");
+    let staged = pail(&a, &["diff", "--staged"]);
+    assert!(staged.contains("-two\n+TWO\n three\n"), "{staged}");
+    let all = pail(&a, &["diff"]);
+    assert!(all.contains("-two\n-three\n+TWO\n+THREE\n"), "{all}");
+    assert_eq!(pail(&a, &["diff", "--staged", "--name-only"]), "a.txt\n");
+
+    // Once committed, the change is what `diff HEAD` shows: the commit against its parent.
+    pail(&a, &["commit", "-a", "-m", "shout"]);
+    assert_eq!(pail(&a, &["diff"]), "");
+    let head = pail(&a, &["diff", "HEAD"]);
+    assert!(
+        head.contains("-two\n-three\n+TWO\n+THREE\n") && head.contains("deleted file mode"),
+        "{head}"
+    );
+    assert_eq!(
+        pail(&a, &["diff", "HEAD~1", "HEAD", "--name-status"]),
+        "M a.txt\nD old.txt\n"
+    );
 }
 
 /// What a working copy keeps, case by case from tests/ignore_conformance.json. go/ignore_test.go
@@ -3768,7 +3852,7 @@ fn ignore_rules_match_the_shared_conformance_cases() {
             std::os::unix::fs::symlink(target.as_str().unwrap(), link).unwrap();
         }
         run(&wc, &["add", "-A"]);
-        let staged = run(&wc, &["diff", "--staged"]);
+        let staged = run(&wc, &["diff", "--staged", "--name-status"]);
         let mut kept: Vec<&str> = staged
             .lines()
             .map(|l| {
