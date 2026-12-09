@@ -53,7 +53,8 @@ pail log --oneline -10
 ```bash
 pail status
 pail add src/parser.rs            # or: pail add -A
-pail diff --staged                # A|M|D per staged path
+pail diff                         # uncommitted changes as a patch (--untracked adds new files)
+pail diff --staged                # the staged changes as a patch (--name-status: A|M|D per path)
 pail commit -m "Fix the parser"   # committed AND published
 ```
 

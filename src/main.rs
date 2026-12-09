@@ -272,21 +272,31 @@ enum Cmd {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Paths changed between two commits, or base→stage (`--staged`).
+    /// Line-by-line changes, as `git diff` prints them: uncommitted work by default.
     #[command(after_long_help = cli_help::DIFF)]
     Diff {
-        /// A revision (default: HEAD against its parent).
+        /// A revision: what it changed against its parent (`HEAD` for the last commit).
         #[arg(add = ArgValueCandidates::new(complete::branches))]
         from: Option<String>,
         /// A second revision: compare `from` with it.
         #[arg(add = ArgValueCandidates::new(complete::branches))]
         to: Option<String>,
-        /// The stage against the base (`--cached` too): `A|M|D <path>` per staged path.
+        /// The stage against the base (`--cached` too).
         #[arg(long, alias = "cached")]
         staged: bool,
+        /// With no revision, include untracked (not ignored) files as additions: everything
+        /// `pail add . && pail commit` would publish.
+        #[arg(long)]
+        untracked: bool,
         /// Paths only.
         #[arg(long)]
         name_only: bool,
+        /// `A|M|D <path>` per changed path.
+        #[arg(long)]
+        name_status: bool,
+        /// A diffstat above the patch.
+        #[arg(long)]
+        stat: bool,
         /// NUL-terminated paths (with --name-only), for scripts and hooks. Works for the
         /// stage and for `<from> [<to>]` alike.
         #[arg(short = 'z')]
@@ -2075,72 +2085,93 @@ async fn run(cli: Cli) -> Result<()> {
             from,
             to,
             staged,
+            untracked,
             name_only,
+            name_status,
+            stat,
             nul,
             diff_filter,
         } => {
             let wt = Worktree::open(&cwd()?)?;
+            let listing = name_only || name_status;
+            // Opened only when needed: a hook's `--staged --name-only` never touches the store.
+            let mut ctx = None;
+            // The changes and, for a working-copy diff, their contents.
+            let (changes, loaded, parent) = match from {
+                None => {
+                    if to.is_some() {
+                        bail!("a second revision needs a first");
+                    }
+                    let (c, d) = wt.uncommitted(staged, untracked, !listing).await?;
+                    (c, Some(d), wt.head.base)
+                }
+                Some(_) if staged || untracked => {
+                    bail!("--staged and --untracked compare the working copy; drop the revision")
+                }
+                Some(r) => {
+                    let ctx = ctx.insert(Ctx::open(None, cli.repo.clone(), ids).await?);
+                    let a = ctx.resolve(&r).await?;
+                    match to {
+                        Some(t) => {
+                            let b = ctx.resolve(&t).await?;
+                            let (ra, rb) = (
+                                wt.repo.root_of(Some(a)).await?,
+                                wt.repo.root_of(Some(b)).await?,
+                            );
+                            (wt.repo.diff(ra, rb).await?, None, Some(a))
+                        }
+                        None => {
+                            let c = wt.repo.commit_obj(&a).await?;
+                            let p = wt.repo.root_of(c.parent).await?;
+                            (wt.repo.diff(p, c.root).await?, None, c.parent)
+                        }
+                    }
+                }
+            };
             // Git's rules: upper-case letters select, lower-case letters exclude.
             let keep = |c: char| match &diff_filter {
                 None => true,
                 Some(f) if f.chars().any(|x| x.is_ascii_uppercase()) => f.contains(c),
                 Some(f) => !f.contains(c.to_ascii_lowercase()),
             };
-            use std::io::Write as _;
-            let mut out = std::io::stdout().lock();
-            let mut emit = |code: char, p: &str| -> Result<()> {
-                if keep(code) {
-                    match (name_only, nul) {
-                        (true, true) => write!(out, "{p}\0")?,
-                        (true, false) => writeln!(out, "{p}")?,
-                        (false, _) => writeln!(out, "{code} {p}")?,
-                    }
-                }
-                Ok(())
+            let code = |c: &pail::manifest::Change| match (&c.old, &c.new) {
+                (None, _) => 'A',
+                (_, None) => 'D',
+                _ => 'M',
             };
-            if staged {
-                let base = wt.base_entries().await?;
-                for (p, s) in &wt.stage {
-                    let code = match (s, base.contains_key(p)) {
-                        (pail::worktree::Staged::Del, _) => 'D',
-                        (_, true) => 'M',
-                        (_, false) => 'A',
-                    };
-                    emit(code, p)?;
+            let changes: Vec<_> = changes.into_iter().filter(|c| keep(code(c))).collect();
+            if listing {
+                use std::io::Write as _;
+                let mut out = std::io::stdout().lock();
+                for c in &changes {
+                    match (name_only, nul) {
+                        (true, true) => write!(out, "{}\0", c.path)?,
+                        (true, false) => writeln!(out, "{}", c.path)?,
+                        (false, _) => writeln!(out, "{} {}", code(c), c.path)?,
+                    }
                 }
                 return Ok(());
             }
-            let ctx = Ctx::open(None, cli.repo, ids).await?;
-            let a = match from {
-                Some(r) => ctx.resolve(&r).await?,
-                None => wt.head.base.context("empty history")?,
+            let opts = pail::gitdiff::DiffOpts {
+                patch: true,
+                stat,
+                ..Default::default()
             };
-            let b = match to {
-                Some(r) => Some(ctx.resolve(&r).await?),
-                None => None,
+            let ctx = match ctx {
+                Some(c) => c,
+                None => Ctx::open(None, cli.repo, ids).await?,
             };
-            let changes = match b {
-                Some(b) => {
-                    let (ra, rb) = (
-                        wt.repo.root_of(Some(a)).await?,
-                        wt.repo.root_of(Some(b)).await?,
-                    );
-                    wt.repo.diff(ra, rb).await?
-                }
-                None => {
-                    let c = wt.repo.commit_obj(&a).await?;
-                    let p = wt.repo.root_of(c.parent).await?;
-                    wt.repo.diff(p, c.root).await?
-                }
-            };
-            for c in changes {
-                let code = match (&c.old, &c.new) {
-                    (None, _) => 'A',
-                    (_, None) => 'D',
-                    _ => 'M',
+            let mut out = Output::open_with(cli.no_pager, Some(&ctx.config));
+            let printer = pail::gitdiff::DiffPrinter::new(&ctx, &opts, out.tty, 7).await?;
+            let r = async {
+                let data = match loaded {
+                    Some(d) => d,
+                    None => printer.load(parent, &changes).await?,
                 };
-                emit(code, &c.path)?;
+                printer.print_loaded(&changes, &data, &mut *out.w)
             }
+            .await;
+            done(out, r)?;
         }
         Cmd::Ls {
             target,
