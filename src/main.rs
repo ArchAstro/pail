@@ -8,7 +8,7 @@ use pail::config::{Config, Scope};
 use pail::hash::Hash;
 use pail::local::LocalRepo;
 use pail::objects::now_date;
-use pail::repo::{CommitRequest, Delta, Repo};
+use pail::repo::{CommitOptions, CommitRequest, Delta, Repo};
 use pail::rev::{Ctx, Ids};
 use pail::worktree::{Checkout, Worktree, seed_ignored};
 
@@ -1195,13 +1195,15 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let writing = repo.writing().await?;
             let mut delta = Delta::new();
-            for e in repo.write_files(&inputs, &Default::default()).await? {
+            let (entries, uploads) = repo.prepare_files(&inputs, &Default::default());
+            for e in entries {
                 delta.insert(e.path.clone(), Some(e));
             }
             for path in deletes {
                 delta.insert(path, None);
             }
-            let commit = publish_put(&ctx, &branch, base, delta, &message, writing).await?;
+            let commit =
+                publish_put(&ctx, &branch, base, delta, &message, writing, uploads).await?;
             println!(
                 "[{branch} {}] {}",
                 commit.short(),
@@ -2668,23 +2670,30 @@ async fn publish_put(
     delta: Delta,
     message: &str,
     writing: pail::lease::Writing,
+    uploads: Vec<pail::repo::Upload>,
 ) -> Result<Hash> {
     let author = ctx.config.identity("author")?;
     let committer = ctx.config.identity("committer")?;
     let date = now_date();
     let out = ctx
         .repo
-        .commit(CommitRequest {
-            branch: branch.to_owned(),
-            base,
-            delta,
-            author,
-            committer,
-            author_date: date.clone(),
-            committer_date: date,
-            message: message.to_owned(),
-            meta: BTreeMap::new(),
-        })
+        .commit_opts(
+            CommitRequest {
+                branch: branch.to_owned(),
+                base,
+                delta,
+                author,
+                committer,
+                author_date: date.clone(),
+                committer_date: date,
+                message: message.to_owned(),
+                meta: BTreeMap::new(),
+            },
+            CommitOptions {
+                uploads,
+                ..Default::default()
+            },
+        )
         .await?;
     writing.done().await?;
     Ok(out.commit)

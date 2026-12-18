@@ -469,6 +469,23 @@ impl Repo {
         }
     }
 
+    /// Drop large in-memory metadata maps between requests on a long-lived client.
+    /// This is an entry budget per map, not a limit on in-flight reads. Never
+    /// call while preparing or publishing commits: a stack may still need pages
+    /// that `prepare_commit` has made readable but not yet stored.
+    pub fn trim_metadata_cache(&self, limit: usize) {
+        fn trim<T>(cache: &Mutex<HashMap<Hash, T>>, limit: usize) {
+            let mut map = cache.lock().unwrap();
+            if map.len() >= limit {
+                *map = HashMap::new();
+            }
+        }
+        trim(&self.pages, limit);
+        trim(&self.commits, limit);
+        trim(&self.metas, limit);
+        trim(&self.heads, limit);
+    }
+
     /// Hold this client's shared write lease until [`crate::lease::Writing::done`]: around
     /// steps that rely on objects staying stored between calls (upload files, then commit
     /// them). Each write takes it too, so a lone call needs no guard.
@@ -1522,15 +1539,16 @@ impl Repo {
         Ok(entries)
     }
 
-    /// Store a regular file without materializing it. As with `write_files`,
-    /// hold `writing()` across this call and publication. An interrupted input
-    /// may leave unreachable chunks but never returns an entry to publish.
-    pub async fn write_stream(
+    /// Prepare a streamed file. Pass the returned uploads to `commit_opts`
+    /// so small packs travel with the manifest. Large chunks are stored as
+    /// they arrive: hold `writing()` until publication. A failed stream can
+    /// leave unreachable chunks but never returns an entry to publish.
+    pub async fn prepare_stream(
         &self,
         path: String,
         kind: Kind,
         mut input: impl futures::AsyncRead + Unpin,
-    ) -> Result<Entry> {
+    ) -> Result<(Entry, Vec<Upload>)> {
         use futures::AsyncReadExt;
         crate::local::check_path(&path)?;
         anyhow::ensure!(kind != Kind::Symlink, "expected a regular file");
@@ -1545,7 +1563,8 @@ impl Repo {
                 kind,
                 data: prefix.into(),
             };
-            return Ok(self.write_files(&[file], &HashMap::new()).await?.remove(0));
+            let (mut entries, uploads) = self.prepare_files(&[file], &HashMap::new());
+            return Ok((entries.remove(0), uploads));
         }
         let source = futures::io::Cursor::new(prefix).chain(input);
         let mut cdc = fastcdc::v2020::AsyncStreamCDC::new(source, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX);
@@ -1565,13 +1584,16 @@ impl Repo {
             }
         }
         writing.done().await?;
-        Ok(Entry {
-            path,
-            kind,
-            size,
-            hash: Hash(*hash.finalize().as_bytes()),
-            loc: Loc::Chunks(refs),
-        })
+        Ok((
+            Entry {
+                path,
+                kind,
+                size,
+                hash: Hash(*hash.finalize().as_bytes()),
+                loc: Loc::Chunks(refs),
+            },
+            Vec::new(),
+        ))
     }
 
     fn prepare_chunk(piece: &[u8], seen: &mut HashSet<Hash>) -> (ChunkRef, Option<Upload>) {

@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,13 @@ import secrets
 import subprocess
 import tempfile
 import threading
+import time
+from urllib.parse import urlsplit
 
 import boto3
+from botocore.auth import S3SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -198,6 +204,37 @@ def check(root, oracle):
         def policy(readers, writers):
             rules = {'version': 1, 'readers': readers, 'branches': {'draft': {'writers': writers}}}
             cli('put', '_policy', '--file', 'policy.json=-', '-m', 'policy', data=json.dumps(rules).encode())
+        if not oracle:
+            # Pause a real signed upload after the first chunk reaches storage.
+            # A second request must be able to publish while the first uploads.
+            endpoint = client.meta.endpoint_url
+            signer = S3SigV4Auth(Credentials('pail', env['PAIL_S3_SECRET']), 's3', 'us-east-1')
+            policy(['sam'], ['sam'])
+            for reason, expected in [('conflict', 409), ('revoked', 403)]:
+                payload = hashlib.shake_256(reason.encode()).digest(9 << 20)
+                old_chunks = set((root / 'repo' / 'chunks').rglob('*'))
+                path = '/pail/pending'
+                req = AWSRequest(method='PUT', url=endpoint + path, data=payload,
+                                 headers={'Content-Length': str(len(payload))})
+                signer.add_auth(req)
+                with contextlib.closing(http.client.HTTPConnection(urlsplit(endpoint).netloc, timeout=20)) as conn:
+                    conn.putrequest('PUT', path)
+                    for key, value in req.headers.items():
+                        conn.putheader(key, value)
+                    conn.endheaders()
+                    conn.send(payload[:7 << 20])
+                    deadline = time.monotonic() + 10
+                    while not any(x not in old_chunks and x.is_file() for x in (root / 'repo' / 'chunks').rglob('*')):
+                        assert time.monotonic() < deadline, 'no chunk received'
+                        time.sleep(.02)
+                    if reason == 'conflict':
+                        client.put_object(Bucket=bucket, Key='pending', Body=b'winner')
+                    else:
+                        policy(['sam'], [])
+                    conn.send(payload[7 << 20:])
+                    assert conn.getresponse().status == expected
+                assert cli('cat', 'draft:pending') == b'winner'
+            print('Native publication: overlapping writer and revoked access rejected')
         policy(['sam'], [])
         status('policy read', 200, client.head_object, Bucket=bucket, Key='hello')
         status('policy write', 403, client.put_object, **obj, Body=b'x')
