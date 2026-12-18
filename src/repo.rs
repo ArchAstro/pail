@@ -21,8 +21,8 @@ use crate::objects::{
     validate_branch, validate_new_branch,
 };
 use crate::pack::{
-    CHUNK_THRESHOLD, INLINE_MAX, PACK_MAX, PackBuilder, chunk_key, chunk_spans, decode_blob,
-    encode_blob, pack_key,
+    CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, CHUNK_THRESHOLD, INLINE_MAX, PACK_MAX, PackBuilder, chunk_key,
+    chunk_spans, decode_blob, encode_blob, pack_key,
 };
 use crate::store::{Cas, Store, Version};
 use serde::{Deserialize, Serialize};
@@ -467,6 +467,23 @@ impl Repo {
             leases: Arc::default(),
             lease_wait: Duration::from_secs(600),
         }
+    }
+
+    /// Drop large in-memory metadata maps between requests on a long-lived client.
+    /// This is an entry budget per map, not a limit on in-flight reads. Never
+    /// call while preparing or publishing commits: a stack may still need pages
+    /// that `prepare_commit` has made readable but not yet stored.
+    pub fn trim_metadata_cache(&self, limit: usize) {
+        fn trim<T>(cache: &Mutex<HashMap<Hash, T>>, limit: usize) {
+            let mut map = cache.lock().unwrap();
+            if map.len() >= limit {
+                *map = HashMap::new();
+            }
+        }
+        trim(&self.pages, limit);
+        trim(&self.commits, limit);
+        trim(&self.metas, limit);
+        trim(&self.heads, limit);
     }
 
     /// Hold this client's shared write lease until [`crate::lease::Writing::done`]: around
@@ -1522,6 +1539,77 @@ impl Repo {
         Ok(entries)
     }
 
+    /// Prepare a streamed file. Pass the returned uploads to `commit_opts`
+    /// so small packs travel with the manifest. Large chunks are stored as
+    /// they arrive: hold `writing()` until publication. A failed stream can
+    /// leave unreachable chunks but never returns an entry to publish.
+    pub async fn prepare_stream(
+        &self,
+        path: String,
+        kind: Kind,
+        mut input: impl futures::AsyncRead + Unpin,
+    ) -> Result<(Entry, Vec<Upload>)> {
+        use futures::AsyncReadExt;
+        crate::local::check_path(&path)?;
+        anyhow::ensure!(kind != Kind::Symlink, "expected a regular file");
+        let mut prefix = Vec::new();
+        (&mut input)
+            .take(CHUNK_THRESHOLD as u64)
+            .read_to_end(&mut prefix)
+            .await?;
+        if prefix.len() < CHUNK_THRESHOLD {
+            let file = FileInput {
+                path,
+                kind,
+                data: prefix.into(),
+            };
+            let (mut entries, uploads) = self.prepare_files(&[file], &HashMap::new());
+            return Ok((entries.remove(0), uploads));
+        }
+        let source = futures::io::Cursor::new(prefix).chain(input);
+        let mut cdc = fastcdc::v2020::AsyncStreamCDC::new(source, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX);
+        let mut pieces = std::pin::pin!(cdc.as_stream());
+        let mut hash = blake3::Hasher::new();
+        let mut refs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut size = 0;
+        let writing = self.writing().await?;
+        while let Some(piece) = pieces.try_next().await.map_err(std::io::Error::from)? {
+            hash.update(&piece.data);
+            let (chunk, upload) = Self::prepare_chunk(&piece.data, &mut seen);
+            size += chunk.len;
+            refs.push(chunk);
+            if let Some(u) = upload {
+                self.upload_one(u).await?;
+            }
+        }
+        writing.done().await?;
+        Ok((
+            Entry {
+                path,
+                kind,
+                size,
+                hash: Hash(*hash.finalize().as_bytes()),
+                loc: Loc::Chunks(refs),
+            },
+            Vec::new(),
+        ))
+    }
+
+    fn prepare_chunk(piece: &[u8], seen: &mut HashSet<Hash>) -> (ChunkRef, Option<Upload>) {
+        let hash = Hash::of(piece);
+        let chunk = ChunkRef {
+            hash,
+            len: piece.len() as u64,
+        };
+        let upload = seen.insert(hash).then(|| Upload {
+            key: chunk_key(&hash),
+            data: Bytes::from(encode_blob(piece)),
+            check_first: true,
+        });
+        (chunk, upload)
+    }
+
     /// [`Repo::write_files`] without the uploads: the entries, and the objects to store before
     /// any commit referring to them is published. Everything is computed locally.
     pub fn prepare_files(
@@ -1558,7 +1646,7 @@ impl Repo {
         }
         let mut packs: Vec<PackBuilder> = vec![PackBuilder::default()];
         let mut in_push: HashMap<Hash, (usize, u64, u64)> = HashMap::new();
-        let mut chunk_uploads: Vec<(Hash, Bytes)> = vec![];
+        let mut chunk_uploads = vec![];
         let mut chunk_seen: HashSet<Hash> = HashSet::new();
 
         // Blobs go into packs in path order, so the files of a directory sit together and a
@@ -1588,15 +1676,10 @@ impl Repo {
             } else if f.data.len() >= CHUNK_THRESHOLD {
                 let mut refs = vec![];
                 for (off, len) in chunk_spans(&f.data) {
-                    let piece = &f.data[off..off + len];
-                    let ch = Hash::of(piece);
-                    if chunk_seen.insert(ch) {
-                        chunk_uploads.push((ch, Bytes::from(encode_blob(piece))));
-                    }
-                    refs.push(ChunkRef {
-                        hash: ch,
-                        len: len as u64,
-                    });
+                    let (chunk, upload) =
+                        Self::prepare_chunk(&f.data[off..off + len], &mut chunk_seen);
+                    refs.push(chunk);
+                    chunk_uploads.extend(upload);
                 }
                 Pending::Done(Loc::Chunks(refs))
             } else if let Some(&(pack, off, len)) = in_push.get(&h) {
@@ -1628,11 +1711,7 @@ impl Repo {
                 data: d.clone(),
                 check_first: false,
             })
-            .chain(chunk_uploads.into_iter().map(|(h, d)| Upload {
-                key: chunk_key(&h),
-                data: d,
-                check_first: true,
-            }))
+            .chain(chunk_uploads)
             .collect();
 
         let mut entries: Vec<Entry> = inputs
@@ -1836,9 +1915,12 @@ impl Repo {
                             }
                         }
                         Job::Chunked(i) => {
-                            let b = self.read_chunked(&entries[i]).await?;
-                            verify(&entries[i], &b)?;
-                            items.push((i, b, true));
+                            let e = &entries[i];
+                            let parts = self
+                                .chunk_stream(e, 0..e.size, 16)?
+                                .try_collect::<Vec<_>>()
+                                .await?;
+                            items.push((i, Bytes::from(parts.concat()), true));
                         }
                     }
                     Ok(Fetched {
@@ -1851,25 +1933,82 @@ impl Repo {
         first.chain(rest)
     }
 
-    async fn read_chunked(&self, e: &Entry) -> Result<Bytes> {
+    /// Read a single logical file in order. Ranges only fetch the chunks that
+    /// overlap them. Inline and packed files use the existing verified reader.
+    pub async fn file_stream(
+        &self,
+        e: &Entry,
+        range: std::ops::Range<u64>,
+    ) -> Result<stream::BoxStream<'static, Result<Bytes>>> {
+        anyhow::ensure!(
+            range.start <= range.end && range.end <= e.size,
+            "invalid file range"
+        );
+        if matches!(e.loc, Loc::Chunks(_)) {
+            return self.chunk_stream(e, range, 2);
+        }
+        let file = self.read_files(std::slice::from_ref(e)).await?.remove(0);
+        let bytes = file.slice(range.start as usize..range.end as usize);
+        Ok(stream::iter([Ok(bytes)]).boxed())
+    }
+
+    fn chunk_stream(
+        &self,
+        e: &Entry,
+        range: std::ops::Range<u64>,
+        parallel: usize,
+    ) -> Result<stream::BoxStream<'static, Result<Bytes>>> {
         let Loc::Chunks(chunks) = &e.loc else {
             bail!("not chunked")
         };
-        let mut parts = Vec::with_capacity(chunks.len());
-        let fetched: Vec<Bytes> = run_ordered(
-            chunks
-                .iter()
-                .map(|c| self.store.get_owned(chunk_key(&c.hash)))
-                .collect(),
-            16,
-        )
-        .await?;
-        for (c, d) in chunks.iter().zip(fetched) {
-            let raw = decode_blob(&d, c.len)?;
-            anyhow::ensure!(Hash::of(&raw) == c.hash, "chunk {} corrupt", c.hash.short());
-            parts.push(raw);
+        let mut start = 0_u64;
+        let mut selected = Vec::new();
+        for c in chunks {
+            let end = start.checked_add(c.len).context("chunk length overflow")?;
+            if start < range.end && end > range.start {
+                let lo = range.start.saturating_sub(start);
+                let hi = range.end.min(end) - start;
+                selected.push((c.clone(), lo..hi, end == e.size));
+            }
+            start = end;
         }
-        Ok(Bytes::from(parts.concat()))
+        anyhow::ensure!(
+            start == e.size && !chunks.is_empty(),
+            "invalid chunk lengths"
+        );
+        let store = self.store.clone();
+        let expected = e.hash;
+        let mut full = (range == (0..e.size)).then(blake3::Hasher::new);
+        Ok(stream::iter(selected)
+            .map(move |(c, slice, last)| {
+                let store = store.clone();
+                async move {
+                    let data = store.get_owned(chunk_key(&c.hash)).await?;
+                    let raw = decode_blob(&data, c.len)?;
+                    anyhow::ensure!(
+                        raw.len() as u64 == c.len && Hash::of(&raw) == c.hash,
+                        "chunk {} corrupt",
+                        c.hash.short()
+                    );
+                    Ok((
+                        Bytes::from(raw).slice(slice.start as usize..slice.end as usize),
+                        last,
+                    ))
+                }
+            })
+            .buffered(parallel)
+            .and_then(move |(data, last)| {
+                if let Some(h) = &mut full {
+                    h.update(&data);
+                    if last && h.finalize().as_bytes() != &expected.0 {
+                        return futures::future::ready(Err(anyhow!(
+                            "file failed hash verification"
+                        )));
+                    }
+                }
+                futures::future::ready(Ok(data))
+            })
+            .boxed())
     }
 
     // ---------- commit protocol ----------

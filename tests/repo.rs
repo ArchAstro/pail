@@ -191,6 +191,117 @@ async fn files_roundtrip_all_storage_classes() {
     }
 }
 
+#[tokio::test]
+async fn streamed_writes_match_buffered_files_and_propagate_late_errors() {
+    use futures::{TryStreamExt, stream};
+    let (_dir, repo) = temp_repo();
+    let mut data = vec![0; 10 << 20];
+    StdRng::seed_from_u64(11).fill(&mut data[..]);
+    let data = Bytes::from(data);
+    for size in [0, 64, 65, CHUNK_THRESHOLD - 1, CHUNK_THRESHOLD, data.len()] {
+        let input = FileInput {
+            path: "file".into(),
+            kind: Kind::Exec,
+            data: data.slice(..size),
+        };
+        let (expected, _) = repo.prepare_files(std::slice::from_ref(&input), &HashMap::new());
+        let frames = input
+            .data
+            .chunks(8317)
+            .map(|part| Ok::<_, std::io::Error>(part));
+        let before = repo.store.stats.snapshot().1;
+        let (actual, uploads) = repo
+            .prepare_stream(
+                input.path.clone(),
+                input.kind,
+                stream::iter(frames).into_async_read(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(actual, expected[0]);
+        if size < CHUNK_THRESHOLD {
+            assert_eq!(repo.store.stats.snapshot().1, before);
+            assert_eq!(
+                uploads.len(),
+                usize::from(matches!(actual.loc, Loc::Pack { .. }))
+            );
+        } else {
+            assert!(uploads.is_empty());
+        }
+        repo.upload(uploads).await.unwrap();
+        assert_eq!(repo.read_files(&[actual]).await.unwrap()[0], input.data);
+    }
+    let frames = stream::iter([
+        Ok(data),
+        Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+    ]);
+    assert!(
+        repo.prepare_stream("broken".into(), Kind::File, frames.into_async_read())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ranges_fetch_only_overlapping_chunks_and_check_their_hashes() {
+    use futures::TryStreamExt;
+    let (_dir, repo) = temp_repo();
+    let mut data = vec![0; 10 << 20];
+    StdRng::seed_from_u64(17).fill(&mut data[..]);
+    let input = FileInput {
+        path: "large".into(),
+        kind: Kind::File,
+        data: data.into(),
+    };
+    let files = repo
+        .write_files(std::slice::from_ref(&input), &HashMap::new())
+        .await
+        .unwrap();
+    let e = &files[0];
+    let Loc::Chunks(chunks) = &e.loc else {
+        panic!("expected chunks")
+    };
+    let boundary = chunks[0].len;
+    let before = repo.store.stats.snapshot().0;
+    let parts = repo
+        .file_stream(e, boundary - 7..boundary + 7)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(repo.store.stats.snapshot().0 - before, 2);
+    assert_eq!(
+        parts.concat(),
+        input.data[boundary as usize - 7..boundary as usize + 7]
+    );
+
+    let mut wrong = e.clone();
+    wrong.hash = Hash::default();
+    assert!(
+        repo.file_stream(&wrong, 0..wrong.size)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .is_err()
+    );
+    repo.store
+        .delete(&pail::pack::chunk_key(&chunks.last().unwrap().hash))
+        .await
+        .unwrap();
+    let first = repo
+        .file_stream(e, 0..1)
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, input.data.slice(..1));
+    assert!(repo.read_files(&files).await.is_err());
+}
+
 fn req(branch: &str, base: Option<Hash>, delta: Delta, msg: &str) -> CommitRequest {
     CommitRequest {
         branch: branch.into(),
@@ -220,6 +331,35 @@ async fn put_files(repo: &Repo, files: &[(&str, &str)]) -> Delta {
         .into_iter()
         .map(|e| (e.path.clone(), Some(e)))
         .collect()
+}
+
+#[tokio::test]
+async fn trimming_metadata_refetches_only_stored_data() {
+    let (_dir, repo) = temp_repo();
+    let files = put_files(&repo, &[("example", "old")]).await;
+    let old = repo
+        .commit(req("main", None, files, "base"))
+        .await
+        .unwrap()
+        .commit;
+    let files = put_files(&repo, &[("example", "new")]).await;
+    let new = repo
+        .commit(req("main", Some(old), files, "edit"))
+        .await
+        .unwrap()
+        .commit;
+    let original = pail::snapshot::Snapshot::open(&repo, old).await.unwrap();
+    assert_eq!(original.read("example").await.unwrap(), "old");
+    let before = repo.store.stats.snapshot().0;
+    repo.trim_metadata_cache(256);
+    repo.commit_obj(&old).await.unwrap();
+    assert_eq!(repo.store.stats.snapshot().0, before);
+    repo.trim_metadata_cache(1);
+    assert_eq!(original.read("example").await.unwrap(), "old");
+    repo.commit_obj(&old).await.unwrap();
+    assert!(repo.store.stats.snapshot().0 >= before + 2);
+    let current = pail::snapshot::Snapshot::open(&repo, new).await.unwrap();
+    assert_eq!(current.read("example").await.unwrap(), "new");
 }
 
 #[tokio::test]

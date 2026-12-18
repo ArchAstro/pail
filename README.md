@@ -492,6 +492,62 @@ checks out the exact commit an event names. `extensions/pail-pr` and `extensions
 are working prototypes; see [docs/extending.md](docs/extending.md). The storage contract
 for the planned workflow system (pail Actions) is [docs/actions.md](docs/actions.md).
 
+## Reading and editing files through S3
+
+`pail s3` runs a local, path-style S3 endpoint for an existing repository. Unlike
+`pail serve`, it exposes the files of **one revision**, not repository storage objects.
+No plugin, checkout, Go executable or database is needed.
+
+```sh
+export PAIL_S3_SECRET=$(openssl rand -hex 32)  # separate from the store credentials
+pail --store file:///path/to/repository s3 --branch main
+# or: pail s3 --commit FULL_PAIL_COMMIT_ID --port 9001
+```
+
+Use bucket `pail`, access key `pail`, the same secret, region `us-east-1` and header-based
+SigV4. For example, in a client process with that secret in its environment:
+
+```python
+import os, boto3
+from botocore.config import Config
+
+s3 = boto3.client('s3', endpoint_url='http://127.0.0.1:9000', region_name='us-east-1',
+                  aws_access_key_id='pail', aws_secret_access_key=os.environ['PAIL_S3_SECRET'],
+                  config=Config(signature_version='s3v4', s3={'addressing_style': 'path'}))
+for page in s3.get_paginator('list_objects_v2').paginate(Bucket='pail'):
+    for item in page.get('Contents', []):
+        print(item['Key'])
+```
+
+- Read-only by default. `--branch` resolves its head once per request; `--commit` fixes
+  the view across requests. Keep that commit reachable: serving it does not pin it against GC.
+- `--branch draft --write` uses your configured pail identity and commits one PUT or DELETE
+  at a time. For create-only writes use `If-None-Match: *`; for updates use `If-Match` with
+  the current ETag. A failed condition returns 412; a concurrent conflict returns 409.
+  Check the file before retrying a lost reply. Each successful change returns `x-pail-commit`.
+- Loopback HTTP only. Anyone with the local secret can access the selected view. If the
+  repository has a policy, pass `--as PRINCIPAL`; each request checks access. Do not
+  forward the port. The gateway is not a multi-user authentication service.
+- GET and HEAD report the commit ID in `x-amz-meta-pail-commit`. ETags are content hashes,
+  not MD5. Last-Modified is the snapshot time. Ranges only fetch the chunks they need.
+  ListObjectsV2 supports prefix, delimiter and pagination, loading the snapshot's file
+  entries per page. Restart the listing if the branch moves between pages.
+- Use a single signed PUT with a known length (limit 5 GiB). Files below 1 MiB follow
+  the ordinary inline/pack path. Larger files stream through the same content-defined
+  chunking as `pail put`. A truncated upload, invalid digest or failed policy recheck
+  does not publish a revision. Unreferenced chunks can remain until `pail gc`.
+- No multipart uploads, presigned URLs, remote copy, custom metadata or ACLs. A symlink
+  reads as its target text; PUT cannot replace it.
+
+For an S3 backing store, configure encryption on the server, not the local client.
+`AWS_SERVER_SIDE_ENCRYPTION=aws:kms` and `AWS_SSE_KMS_KEY_ID` (the full key ARN) are
+read by the S3 store. Restrict the role and bucket policy to the intended key. Object
+body encryption does not hide object names, including branch names, or protect local
+working copies. Use opaque names and a bare `--store` when appropriate.
+
+After `cargo build --bin pail`, run `python3 scripts/s3-compat.py` with boto3 installed.
+Use `--oracle /path/to/pail-s3` to compare with the standalone Go implementation.
+
 ## Auth: credential providers are extensions
 
 Most people have no bucket credentials. Pail asks an installed **credential provider** for

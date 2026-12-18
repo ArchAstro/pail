@@ -17,17 +17,22 @@ bytes = "1"
 chrono = "0.4"
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
-fastcdc = "3"
+fastcdc = { version = "3", features = ["futures"] }
 fs2 = "0.4"
 futures = "0.3"
 globset = "0.4.20"
 hex = "0.4"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 ignore = "0.4"
 libc = "0.2.191"
 memmap2 = "0.9.11"
 object_store = { version = "0.14", features = ["aws", "gcp"] }
 rand = "0.9"
 regex = "1"
+s3s = "0.17"
+s3s-sigv4 = "0.17"
+sync_wrapper = { version = "1", features = ["futures"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
