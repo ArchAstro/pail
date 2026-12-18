@@ -17,3 +17,7 @@ targets = [
 ignore-dev-dependencies = true
 # The workspace's own crate (publish = false) is covered by LICENSE.
 private = { ignore = true }
+
+# s3s uses xxhash-rust under the Boost Software License 1.0.
+[xxhash-rust]
+accepted = ["BSL-1.0"]

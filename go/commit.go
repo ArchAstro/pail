@@ -724,16 +724,17 @@ func prepareFiles(edits map[string]FileEdit, reuse map[Hash]Loc) (out map[string
 	return out, append(uploads, chunks...), reused
 }
 
-// ValidPath reports whether a checkout can write path (src/repo.rs bad_path).
-// Reject .pail and .git components even on case-insensitive file systems.
-func ValidPath(path string) bool {
+// badPath reports whether no checkout writes path (src/repo.rs bad_path): it is not a plain
+// relative one, or is under a .pail or a .git, whose config and hooks name programs to run.
+// Case is ignored, as some file systems do.
+func badPath(path string) bool {
 	for seg := range strings.SplitSeq(path, "/") {
 		switch asciiLower(seg) {
 		case "", ".", "..", ".pail", ".git":
-			return false
+			return true
 		}
 	}
-	return !strings.Contains(path, "\x00")
+	return strings.Contains(path, "\x00")
 }
 
 func asciiLower(s string) string {
@@ -749,7 +750,7 @@ func asciiLower(s string) string {
 // before paths were checked, can be changed and deleted.
 func badPut(delta map[string]*Entry, entries []Entry) (path string, bad bool) {
 	for path, e := range delta {
-		if e != nil && !ValidPath(path) && find(entries, path) == nil {
+		if e != nil && badPath(path) && find(entries, path) == nil {
 			return path, true
 		}
 	}

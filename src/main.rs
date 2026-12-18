@@ -14,6 +14,7 @@ use pail::worktree::{Checkout, Worktree, seed_ignored};
 
 mod cli_help;
 mod complete;
+mod s3;
 
 #[derive(Parser)]
 #[command(
@@ -388,6 +389,8 @@ enum Cmd {
     /// Which credential a store uses, and whether it works.
     #[command(subcommand, arg_required_else_help = true, after_long_help = cli_help::AUTH)]
     Auth(AuthCmd),
+    /// Expose one branch or commit as a local S3 bucket (requires PAIL_S3_SECRET).
+    S3(s3::Args),
     /// Serve a store over https:// to people without bucket credentials (a stateless proxy).
     #[command(after_long_help = cli_help::SERVE)]
     Serve {
@@ -1190,37 +1193,10 @@ async fn run(cli: Cli) -> Result<()> {
                     .into());
                 }
             }
-            // The files must stay stored until the commit naming them lands.
-            let writing = repo.writing().await?;
-            let mut delta: Delta = BTreeMap::new();
-            for e in repo
-                .write_files(&inputs, &std::collections::HashMap::new())
-                .await?
-            {
-                delta.insert(e.path.clone(), Some(e));
-            }
-            for d in deletes {
-                delta.insert(d, None);
-            }
-            let who = ctx.config.identity("author")?;
-            let date = now_date();
-            let out = repo
-                .commit(CommitRequest {
-                    branch: branch.clone(),
-                    base,
-                    delta,
-                    author: who.clone(),
-                    author_date: date.clone(),
-                    committer: ctx.config.identity("committer")?,
-                    committer_date: date,
-                    message: message.clone(),
-                    meta: BTreeMap::new(),
-                })
-                .await?;
-            writing.done().await?;
+            let commit = publish_put(&ctx, &branch, base, &inputs, deletes, &message).await?;
             println!(
                 "[{branch} {}] {}",
-                out.commit.short(),
+                commit.short(),
                 message.lines().next().unwrap_or("")
             );
         }
@@ -1466,6 +1442,10 @@ async fn run(cli: Cli) -> Result<()> {
             global,
         }) => auth_use(&provider, url, global)?,
         Cmd::Auth(AuthCmd::Status { store }) => auth_status(store).await?,
+        Cmd::S3(args) => {
+            let ctx = Ctx::open(cli.store, cli.repo, ids).await?;
+            s3::serve(ctx, args).await?;
+        }
         Cmd::Serve {
             store,
             addr,
@@ -2669,6 +2649,45 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The caller checks paths and preconditions at `base`. Keep the files under a
+/// write lease until the conditional commit that names them lands.
+async fn publish_put(
+    ctx: &Ctx,
+    branch: &str,
+    base: Option<Hash>,
+    inputs: &[pail::repo::FileInput],
+    deletes: Vec<String>,
+    message: &str,
+) -> Result<Hash> {
+    let author = ctx.config.identity("author")?;
+    let committer = ctx.config.identity("committer")?;
+    let writing = ctx.repo.writing().await?;
+    let mut delta = Delta::new();
+    for e in ctx.repo.write_files(inputs, &Default::default()).await? {
+        delta.insert(e.path.clone(), Some(e));
+    }
+    for d in deletes {
+        delta.insert(d, None);
+    }
+    let date = now_date();
+    let out = ctx
+        .repo
+        .commit(CommitRequest {
+            branch: branch.to_owned(),
+            base,
+            delta,
+            author,
+            committer,
+            author_date: date.clone(),
+            committer_date: date,
+            message: message.to_owned(),
+            meta: BTreeMap::new(),
+        })
+        .await?;
+    writing.done().await?;
+    Ok(out.commit)
 }
 
 /// Fail unless what `put` is asked for makes a tree that can be checked out: each path safe,

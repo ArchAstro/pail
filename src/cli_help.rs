@@ -55,6 +55,7 @@ Access
   auth list|install|use     Credential providers (extensions) for stores you can't reach directly
   auth status|logout        Which provider a store uses, and whether it works
   serve --store <url>       Run a proxy so people without bucket credentials can use https://
+  s3 --branch NAME          Expose files as a local S3 bucket (--commit ID for a fixed view)
 
 Repository
   config [<key> [<value>]]  Options, as `git config` (user.name, core.hooksPath, …)
