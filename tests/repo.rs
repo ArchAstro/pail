@@ -209,8 +209,9 @@ async fn streamed_writes_match_buffered_files_and_propagate_late_errors() {
             .data
             .chunks(8317)
             .map(|part| Ok::<_, std::io::Error>(part));
-        let actual = repo
-            .write_stream(
+        let before = repo.store.stats.snapshot().1;
+        let (actual, uploads) = repo
+            .prepare_stream(
                 input.path.clone(),
                 input.kind,
                 stream::iter(frames).into_async_read(),
@@ -218,6 +219,16 @@ async fn streamed_writes_match_buffered_files_and_propagate_late_errors() {
             .await
             .unwrap();
         assert_eq!(actual, expected[0]);
+        if size < CHUNK_THRESHOLD {
+            assert_eq!(repo.store.stats.snapshot().1, before);
+            assert_eq!(
+                uploads.len(),
+                usize::from(matches!(actual.loc, Loc::Pack { .. }))
+            );
+        } else {
+            assert!(uploads.is_empty());
+        }
+        repo.upload(uploads).await.unwrap();
         assert_eq!(repo.read_files(&[actual]).await.unwrap()[0], input.data);
     }
     let frames = stream::iter([
@@ -225,7 +236,7 @@ async fn streamed_writes_match_buffered_files_and_propagate_late_errors() {
         Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
     ]);
     assert!(
-        repo.write_stream("broken".into(), Kind::File, frames.into_async_read())
+        repo.prepare_stream("broken".into(), Kind::File, frames.into_async_read())
             .await
             .is_err()
     );
@@ -320,6 +331,35 @@ async fn put_files(repo: &Repo, files: &[(&str, &str)]) -> Delta {
         .into_iter()
         .map(|e| (e.path.clone(), Some(e)))
         .collect()
+}
+
+#[tokio::test]
+async fn trimming_metadata_refetches_only_stored_data() {
+    let (_dir, repo) = temp_repo();
+    let files = put_files(&repo, &[("example", "old")]).await;
+    let old = repo
+        .commit(req("main", None, files, "base"))
+        .await
+        .unwrap()
+        .commit;
+    let files = put_files(&repo, &[("example", "new")]).await;
+    let new = repo
+        .commit(req("main", Some(old), files, "edit"))
+        .await
+        .unwrap()
+        .commit;
+    let original = pail::snapshot::Snapshot::open(&repo, old).await.unwrap();
+    assert_eq!(original.read("example").await.unwrap(), "old");
+    let before = repo.store.stats.snapshot().0;
+    repo.trim_metadata_cache(256);
+    repo.commit_obj(&old).await.unwrap();
+    assert_eq!(repo.store.stats.snapshot().0, before);
+    repo.trim_metadata_cache(1);
+    assert_eq!(original.read("example").await.unwrap(), "old");
+    repo.commit_obj(&old).await.unwrap();
+    assert!(repo.store.stats.snapshot().0 >= before + 2);
+    let current = pail::snapshot::Snapshot::open(&repo, new).await.unwrap();
+    assert_eq!(current.read("example").await.unwrap(), "new");
 }
 
 #[tokio::test]

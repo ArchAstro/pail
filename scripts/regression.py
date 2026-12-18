@@ -116,15 +116,18 @@ def pair(binary, peer, store, root, count):
 
 # Relative gates, not promises of an absolute speed on shared runners. Check
 # repeated slowdowns, not one outlying measurement. Counts have no jitter allowance.
-def regressions(pairs, check_calls=True):
+def regressions(pairs, *, gateway=False):
     failures = []
-    for metric, factor in [('p95_ms', 1.50), ('cpu_ms_op', 1.30), ('peak_kib', 1.30), ('ops_s', .75)]:
+    limits = [('p95_ms', 1.50), ('cpu_ms_op', 1.30), ('peak_kib', 1.30), ('ops_s', .75)]
+    if gateway:  # A faster read must not hide a slower write or vice versa.
+        limits.extend([('put_p95_ms', 1.20), ('get_p95_ms', 1.50), ('range_p95_ms', 1.50)])
+    for metric, factor in limits:
         require(all(row[v][metric] > 0 for row in pairs for v in ('upstream', 'candidate')),
                 'missing or zero measurement for ' + metric)
         ratios = [row['candidate'][metric] / row['upstream'][metric] for row in pairs]
         if sum((r < factor if factor < 1 else r > factor) for r in ratios) >= math.ceil(.75 * len(pairs)):
             failures.append(metric)
-    for row in pairs if check_calls else []:
+    for row in [] if gateway else pairs:
         a, b = row['upstream'], row['candidate']
         if not a['calls'] or not b['calls'] or b['calls_op'] > a['calls_op']:
             failures.append('store calls')

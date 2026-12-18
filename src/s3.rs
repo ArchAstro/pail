@@ -26,6 +26,8 @@ use sync_wrapper::SyncStream;
 const BUCKET: &str = "pail";
 // Single signed PUTs only. Multipart uploads have a separate protocol.
 const MAX_PUT: u64 = 5 << 30;
+// Keep hot snapshots between requests, not the whole history of the branch.
+const METADATA_ENTRIES: usize = 256;
 
 #[derive(clap::Args)]
 #[group(id = "source", required = true, multiple = false)]
@@ -60,6 +62,7 @@ struct Gateway {
     identity: Option<Identity>,
     writable: bool,
     uploads: tokio::sync::Semaphore,
+    publication: tokio::sync::Mutex<()>,
 }
 
 pub async fn serve(ctx: Ctx, args: Args) -> Result<()> {
@@ -88,6 +91,7 @@ pub async fn serve(ctx: Ctx, args: Args) -> Result<()> {
         identity: args.principal.map(|p| Identity::new(&p, &[])),
         writable: args.write,
         uploads: tokio::sync::Semaphore::new(4),
+        publication: tokio::sync::Mutex::new(()),
     };
     gateway.view(BUCKET, args.write).await?;
     let mut builder = S3ServiceBuilder::new(gateway);
@@ -203,10 +207,7 @@ fn precondition(e: Option<&Entry>, condition: Option<&ETagCondition>, none: bool
 }
 
 impl Gateway {
-    async fn view(&self, bucket: &str, write: bool) -> S3Result<Snapshot<'_>> {
-        if bucket != BUCKET {
-            return Err(s3_error!(NoSuchBucket));
-        }
+    async fn authorize(&self, write: bool) -> S3Result<()> {
         if write && (!self.writable || self.branch.is_none()) {
             return Err(s3_error!(AccessDenied));
         }
@@ -223,6 +224,20 @@ impl Gateway {
                 return Err(s3_error!(AccessDenied));
             }
         }
+        Ok(())
+    }
+
+    async fn view(&self, bucket: &str, write: bool) -> S3Result<Snapshot<'_>> {
+        if bucket != BUCKET {
+            return Err(s3_error!(NoSuchBucket));
+        }
+        // Readers can follow a branch moved by another process. Never wait
+        // behind a publish, or evict pages it may not yet have stored.
+        if let Ok(_idle) = self.publication.try_lock() {
+            self.ctx.repo.trim_metadata_cache(METADATA_ENTRIES);
+        }
+        self.authorize(write).await?;
+        let repo = &self.ctx.repo;
         let head = match self.pinned {
             Some(h) => h,
             None => {
@@ -255,6 +270,7 @@ impl Gateway {
         base: Hash,
         path: String,
         entry: Option<Entry>,
+        uploads: Vec<pail::repo::Upload>,
         writing: pail::lease::Writing,
     ) -> S3Result<Hash> {
         let method = if entry.is_some() { "PUT" } else { "DELETE" };
@@ -262,6 +278,13 @@ impl Gateway {
             .branch
             .as_deref()
             .ok_or_else(|| s3_error!(AccessDenied))?;
+        // A gateway follows one branch. Let uploads run together, but don't
+        // race our own branch updates. Other processes still use the same CAS.
+        let _turn = self.publication.lock().await;
+        self.ctx.repo.trim_metadata_cache(METADATA_ENTRIES);
+        // Permission can change while streaming or waiting. Keep the original
+        // base so a conflicting change still fails, even after a queued write.
+        self.authorize(true).await?;
         super::publish_put(
             &self.ctx,
             branch,
@@ -269,6 +292,7 @@ impl Gateway {
             [(path.clone(), entry)].into(),
             &format!("s3: {method} {path}"),
             writing,
+            uploads,
         )
         .await
         .map_err(|e| {
@@ -396,9 +420,9 @@ impl S3 for Gateway {
         let writing = s.repo.writing().await.map_err(storage)?;
         // s3s checks the signed payload through EOF. Never move the branch
         // until the entire stream, including the final digest, has succeeded.
-        let file = s
+        let (file, uploads) = s
             .repo
-            .write_stream(i.key.clone(), kind, reader)
+            .prepare_stream(i.key.clone(), kind, reader)
             .await
             .map_err(|e| {
                 if e.downcast_ref::<std::io::Error>()
@@ -413,10 +437,9 @@ impl S3 for Gateway {
             return Err(s3_error!(IncompleteBody));
         }
         let tag = etag(&file);
-        // Policy can change during a long transfer. Recheck permission, not
-        // the base: concurrent edits must still conflict with our first view.
-        self.view(&i.bucket, true).await?;
-        let id = self.publish(s.commit, i.key, Some(file), writing).await?;
+        let id = self
+            .publish(s.commit, i.key, Some(file), uploads, writing)
+            .await?;
         let mut res = S3Response::new(PutObjectOutput {
             e_tag: Some(tag),
             ..Default::default()
@@ -439,7 +462,9 @@ impl S3 for Gateway {
         let mut res = S3Response::new(DeleteObjectOutput::default());
         if old.is_some() {
             let writing = s.repo.writing().await.map_err(storage)?;
-            let id = self.publish(s.commit, i.key, None, writing).await?;
+            let id = self
+                .publish(s.commit, i.key, None, Vec::new(), writing)
+                .await?;
             res.headers
                 .insert("x-pail-commit", id.hex().parse().unwrap());
         }

@@ -77,7 +77,9 @@ def window(server_pair, data, wave, clients, count):
     seconds = time.monotonic()-start
     after, end_rss, peak = usage(proc.pid)
     latency = [sum(s) for s in samples]
-    return dict(n=len(samples), seconds=seconds, ops_s=len(samples)/seconds,
+    stages = {name: percentile(times, .95) for name, times in
+              zip(('put_p95_ms', 'get_p95_ms', 'range_p95_ms'), zip(*samples))}
+    return dict(n=len(samples), seconds=seconds, ops_s=len(samples)/seconds, **stages,
                 cpu_ms_op=1000*(after-cpu)/len(samples), rss_start_kib=rss, rss_kib=end_rss,
                 peak_kib=peak, p50_ms=percentile(latency, .5), p95_ms=percentile(latency, .95),
                 p99_ms=percentile(latency, .99), samples=samples)
@@ -124,7 +126,7 @@ def main():
                 pair[k] = result
             report['pairs'].append(pair)
             args.out.write_text(json.dumps(report) + '\n')
-        failures = regressions(report['pairs'], check_calls=False) if args.previous else []
+        failures = regressions(report['pairs'], gateway=True) if args.previous else []
         report.update(complete=True, regressions=failures)
         args.out.write_text(json.dumps(report) + '\n')
         require(not failures, 'gateway regression: ' + ', '.join(failures))
