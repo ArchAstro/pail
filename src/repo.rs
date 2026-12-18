@@ -1836,9 +1836,12 @@ impl Repo {
                             }
                         }
                         Job::Chunked(i) => {
-                            let b = self.read_chunked(&entries[i]).await?;
-                            verify(&entries[i], &b)?;
-                            items.push((i, b, true));
+                            let e = &entries[i];
+                            let parts = self
+                                .chunk_stream(e, 0..e.size, 16)?
+                                .try_collect::<Vec<_>>()
+                                .await?;
+                            items.push((i, Bytes::from(parts.concat()), true));
                         }
                     }
                     Ok(Fetched {
@@ -1851,25 +1854,82 @@ impl Repo {
         first.chain(rest)
     }
 
-    async fn read_chunked(&self, e: &Entry) -> Result<Bytes> {
+    /// Read a single logical file in order. Ranges only fetch the chunks that
+    /// overlap them. Inline and packed files use the existing verified reader.
+    pub async fn file_stream(
+        &self,
+        e: &Entry,
+        range: std::ops::Range<u64>,
+    ) -> Result<stream::BoxStream<'static, Result<Bytes>>> {
+        anyhow::ensure!(
+            range.start <= range.end && range.end <= e.size,
+            "invalid file range"
+        );
+        if matches!(e.loc, Loc::Chunks(_)) {
+            return self.chunk_stream(e, range, 2);
+        }
+        let file = self.read_files(std::slice::from_ref(e)).await?.remove(0);
+        let bytes = file.slice(range.start as usize..range.end as usize);
+        Ok(stream::iter([Ok(bytes)]).boxed())
+    }
+
+    fn chunk_stream(
+        &self,
+        e: &Entry,
+        range: std::ops::Range<u64>,
+        parallel: usize,
+    ) -> Result<stream::BoxStream<'static, Result<Bytes>>> {
         let Loc::Chunks(chunks) = &e.loc else {
             bail!("not chunked")
         };
-        let mut parts = Vec::with_capacity(chunks.len());
-        let fetched: Vec<Bytes> = run_ordered(
-            chunks
-                .iter()
-                .map(|c| self.store.get_owned(chunk_key(&c.hash)))
-                .collect(),
-            16,
-        )
-        .await?;
-        for (c, d) in chunks.iter().zip(fetched) {
-            let raw = decode_blob(&d, c.len)?;
-            anyhow::ensure!(Hash::of(&raw) == c.hash, "chunk {} corrupt", c.hash.short());
-            parts.push(raw);
+        let mut start = 0_u64;
+        let mut selected = Vec::new();
+        for c in chunks {
+            let end = start.checked_add(c.len).context("chunk length overflow")?;
+            if start < range.end && end > range.start {
+                let lo = range.start.saturating_sub(start);
+                let hi = range.end.min(end) - start;
+                selected.push((c.clone(), lo..hi, end == e.size));
+            }
+            start = end;
         }
-        Ok(Bytes::from(parts.concat()))
+        anyhow::ensure!(
+            start == e.size && !chunks.is_empty(),
+            "invalid chunk lengths"
+        );
+        let store = self.store.clone();
+        let expected = e.hash;
+        let mut full = (range == (0..e.size)).then(blake3::Hasher::new);
+        Ok(stream::iter(selected)
+            .map(move |(c, slice, last)| {
+                let store = store.clone();
+                async move {
+                    let data = store.get_owned(chunk_key(&c.hash)).await?;
+                    let raw = decode_blob(&data, c.len)?;
+                    anyhow::ensure!(
+                        raw.len() as u64 == c.len && Hash::of(&raw) == c.hash,
+                        "chunk {} corrupt",
+                        c.hash.short()
+                    );
+                    Ok((
+                        Bytes::from(raw).slice(slice.start as usize..slice.end as usize),
+                        last,
+                    ))
+                }
+            })
+            .buffered(parallel)
+            .and_then(move |(data, last)| {
+                if let Some(h) = &mut full {
+                    h.update(&data);
+                    if last && h.finalize().as_bytes() != &expected.0 {
+                        return futures::future::ready(Err(anyhow!(
+                            "file failed hash verification"
+                        )));
+                    }
+                }
+                futures::future::ready(Ok(data))
+            })
+            .boxed())
     }
 
     // ---------- commit protocol ----------

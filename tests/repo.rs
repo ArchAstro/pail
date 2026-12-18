@@ -191,6 +191,66 @@ async fn files_roundtrip_all_storage_classes() {
     }
 }
 
+#[tokio::test]
+async fn ranges_fetch_only_overlapping_chunks_and_check_their_hashes() {
+    use futures::TryStreamExt;
+    let (_dir, repo) = temp_repo();
+    let mut data = vec![0; 10 << 20];
+    StdRng::seed_from_u64(17).fill(&mut data[..]);
+    let input = FileInput {
+        path: "large".into(),
+        kind: Kind::File,
+        data: data.into(),
+    };
+    let files = repo
+        .write_files(std::slice::from_ref(&input), &HashMap::new())
+        .await
+        .unwrap();
+    let e = &files[0];
+    let Loc::Chunks(chunks) = &e.loc else {
+        panic!("expected chunks")
+    };
+    let boundary = chunks[0].len;
+    let before = repo.store.stats.snapshot().0;
+    let parts = repo
+        .file_stream(e, boundary - 7..boundary + 7)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(repo.store.stats.snapshot().0 - before, 2);
+    assert_eq!(
+        parts.concat(),
+        input.data[boundary as usize - 7..boundary as usize + 7]
+    );
+
+    let mut wrong = e.clone();
+    wrong.hash = Hash::default();
+    assert!(
+        repo.file_stream(&wrong, 0..wrong.size)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .is_err()
+    );
+    repo.store
+        .delete(&pail::pack::chunk_key(&chunks.last().unwrap().hash))
+        .await
+        .unwrap();
+    let first = repo
+        .file_stream(e, 0..1)
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, input.data.slice(..1));
+    assert!(repo.read_files(&files).await.is_err());
+}
+
 fn req(branch: &str, base: Option<Hash>, delta: Delta, msg: &str) -> CommitRequest {
     CommitRequest {
         branch: branch.into(),

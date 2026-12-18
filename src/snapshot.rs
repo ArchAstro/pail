@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use futures::TryStreamExt;
 
 use crate::hash::Hash;
 use crate::manifest::{Entry, Kind, Page};
@@ -196,9 +197,14 @@ impl<'a> Snapshot<'a> {
 
     /// Bytes `[offset, offset+len)` of a file, clamped to its size.
     pub async fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Bytes> {
-        let data = self.read(path).await?;
-        let start = (offset as usize).min(data.len());
-        let end = (offset.saturating_add(len) as usize).min(data.len());
-        Ok(data.slice(start..end))
+        let file = self.file(path).await?.context("file not found")?;
+        let range = offset.min(file.size)..offset.saturating_add(len).min(file.size);
+        let parts = self
+            .repo
+            .file_stream(&file, range)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(Bytes::from(parts.concat()))
     }
 }
