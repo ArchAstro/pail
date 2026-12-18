@@ -532,8 +532,18 @@ for page in s3.get_paginator('list_objects_v2').paginate(Bucket='pail'):
   not MD5. Last-Modified is the snapshot time. Ranges only fetch the chunks they need.
   ListObjectsV2 supports prefix, delimiter and pagination, loading the snapshot's file
   entries per page. Restart the listing if the branch moves between pages.
-- Single PUTs are buffered up to 64 MiB. No multipart uploads, presigned URLs, remote
-  copy, custom metadata or ACLs. A symlink reads as its target text; PUT cannot replace it.
+- Use a single signed PUT with a known length (limit 5 GiB). Files below 1 MiB follow
+  the ordinary inline/pack path. Larger files stream through the same content-defined
+  chunking as `pail put`. A truncated upload, invalid digest or failed policy recheck
+  does not publish a revision. Unreferenced chunks can remain until `pail gc`.
+- No multipart uploads, presigned URLs, remote copy, custom metadata or ACLs. A symlink
+  reads as its target text; PUT cannot replace it.
+
+For an S3 backing store, configure encryption on the server, not the local client.
+`AWS_SERVER_SIDE_ENCRYPTION=aws:kms` and `AWS_SSE_KMS_KEY_ID` (the full key ARN) are
+read by the S3 store. Restrict the role and bucket policy to the intended key. Object
+body encryption does not hide object names, including branch names, or protect local
+working copies. Use opaque names and a bare `--store` when appropriate.
 
 After `cargo build --bin pail`, run `python3 scripts/s3-compat.py` with boto3 installed.
 Use `--oracle /path/to/pail-s3` to compare with the standalone Go implementation.

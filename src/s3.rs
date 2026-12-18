@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, ensure};
-use bytes::BytesMut;
-use futures::TryStreamExt;
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
 use hyper::StatusCode;
 use hyper_util::rt::TokioIo;
 use pail::gitdate::GitDate;
@@ -12,7 +12,7 @@ use pail::hash::Hash;
 use pail::manifest::{Entry, Kind};
 use pail::objects::{ref_key, validate_branch};
 use pail::policy::{self, Identity, Op, Policy};
-use pail::repo::{ConflictError, FileInput, InvalidChangeError};
+use pail::repo::{ConflictError, InvalidChangeError};
 use pail::rev::Ctx;
 use pail::snapshot::Snapshot;
 use s3s::access::{S3Access, S3AccessContext};
@@ -24,8 +24,8 @@ use s3s::{S3, S3Request, S3Response, S3Result, s3_error};
 use sync_wrapper::SyncStream;
 
 const BUCKET: &str = "pail";
-// Uploads go through the same in-memory file input as `pail put`.
-const MAX_PUT: u64 = 64 * 1024 * 1024;
+// Single signed PUTs only. Multipart uploads have a separate protocol.
+const MAX_PUT: u64 = 5 << 30;
 
 #[derive(clap::Args)]
 #[group(id = "source", required = true, multiple = false)]
@@ -250,11 +250,14 @@ impl Gateway {
         Ok((snap, file))
     }
 
-    async fn publish(&self, base: Hash, path: String, input: Option<FileInput>) -> S3Result<Hash> {
-        let (method, inputs, deletes) = match input {
-            Some(f) => ("PUT", vec![f], vec![]),
-            None => ("DELETE", vec![], vec![path.clone()]),
-        };
+    async fn publish(
+        &self,
+        base: Hash,
+        path: String,
+        entry: Option<Entry>,
+        writing: pail::lease::Writing,
+    ) -> S3Result<Hash> {
+        let method = if entry.is_some() { "PUT" } else { "DELETE" };
         let branch = self
             .branch
             .as_deref()
@@ -263,9 +266,9 @@ impl Gateway {
             &self.ctx,
             branch,
             Some(base),
-            &inputs,
-            deletes,
+            [(path.clone(), entry)].into(),
             &format!("s3: {method} {path}"),
+            writing,
         )
         .await
         .map_err(|e| {
@@ -377,24 +380,45 @@ impl S3 for Gateway {
         if kind == Kind::Symlink {
             return Err(s3_error!(InvalidObjectState));
         }
-        let mut data = BytesMut::new();
-        if let Some(mut body) = i.body {
-            while let Some(bytes) = body.try_next().await.map_err(|_| s3_error!(BadDigest))? {
-                if (data.len() + bytes.len()) as u64 > MAX_PUT {
-                    return Err(s3_error!(EntityTooLarge));
-                }
-                data.extend_from_slice(&bytes);
-            }
+        let len = i
+            .content_length
+            .ok_or_else(|| s3_error!(MissingContentLength))?;
+        if !(0..=MAX_PUT as i64).contains(&len) {
+            return Err(s3_error!(EntityTooLarge));
         }
-        let hash = Hash::of(&data);
-        let file = FileInput {
-            path: i.key.clone(),
-            kind,
-            data: data.freeze(),
-        };
-        let id = self.publish(s.commit, i.key, Some(file)).await?;
+        let body = i
+            .body
+            .unwrap_or_else(|| StreamingBlob::from_bytes(Bytes::new()));
+        let reader = body
+            .map_err(|_: s3s::StdError| std::io::Error::from(std::io::ErrorKind::InvalidData))
+            .boxed()
+            .into_async_read();
+        let writing = s.repo.writing().await.map_err(storage)?;
+        // s3s checks the signed payload through EOF. Never move the branch
+        // until the entire stream, including the final digest, has succeeded.
+        let file = s
+            .repo
+            .write_stream(i.key.clone(), kind, reader)
+            .await
+            .map_err(|e| {
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+                {
+                    s3_error!(BadDigest)
+                } else {
+                    storage(e)
+                }
+            })?;
+        if file.size != len as u64 {
+            return Err(s3_error!(IncompleteBody));
+        }
+        let tag = etag(&file);
+        // Policy can change during a long transfer. Recheck permission, not
+        // the base: concurrent edits must still conflict with our first view.
+        self.view(&i.bucket, true).await?;
+        let id = self.publish(s.commit, i.key, Some(file), writing).await?;
         let mut res = S3Response::new(PutObjectOutput {
-            e_tag: Some(ETag::Strong(hash.hex())),
+            e_tag: Some(tag),
             ..Default::default()
         });
         res.headers
@@ -414,7 +438,8 @@ impl S3 for Gateway {
         precondition(old.as_ref(), i.if_match.as_ref(), none.is_some())?;
         let mut res = S3Response::new(DeleteObjectOutput::default());
         if old.is_some() {
-            let id = self.publish(s.commit, i.key, None).await?;
+            let writing = s.repo.writing().await.map_err(storage)?;
+            let id = self.publish(s.commit, i.key, None, writing).await?;
             res.headers
                 .insert("x-pail-commit", id.hex().parse().unwrap());
         }

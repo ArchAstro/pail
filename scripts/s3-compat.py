@@ -55,7 +55,8 @@ def check(root, oracle):
         except ClientError as e:
             response = e.response
         code = response['ResponseMetadata']['HTTPStatusCode']
-        results[label] = code
+        if label is not None:
+            results[label] = code
         assert code == expected, (label, code, response.get('Error', {}).get('Code'))
         return response
 
@@ -172,6 +173,27 @@ def check(root, oracle):
         client.meta.events.register('before-send.s3.PutObject', tamper)
         status('tampered body', 400, client.put_object, Bucket=bucket, Key='hello', Body=b'new')
         assert cli('cat', 'draft:hello') == b'hello'
+    if not oracle:
+        # Send more than the old buffer limit without allocating a file-sized body.
+        with serve(*writable) as client, tempfile.TemporaryFile() as source:
+            block = hashlib.shake_256(b'stream').digest(1 << 20)
+            for _ in range(65):
+                source.write(block)
+            source.seek(0)
+            client.put_object(Bucket=bucket, Key='stream', Body=source)
+            stream = client.get_object(Bucket=bucket, Key='stream')['Body']
+            for _ in range(65):
+                assert stream.read(len(block)) == block
+            assert stream.read() == b''
+        with serve(*writable) as client:
+            # Late failure: several chunks have already been processed.
+            before = cli('log', '--json', 'draft')
+            def corrupt_tail(request, **_):
+                request.body = big[:-1] + bytes([big[-1] ^ 1])
+            client.meta.events.register('before-send.s3.PutObject', corrupt_tail)
+            status(None, 400, client.put_object, Bucket=bucket, Key='hello', Body=big)
+            assert cli('log', '--json', 'draft') == before and cli('cat', 'draft:hello') == b'hello'
+            print('Native streaming: 65 MiB verified, corrupt tail refused without publication')
     with serve(*writable, '--as', 'sam') as client:
         def policy(readers, writers):
             rules = {'version': 1, 'readers': readers, 'branches': {'draft': {'writers': writers}}}
