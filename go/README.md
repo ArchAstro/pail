@@ -45,6 +45,12 @@ next, err := repo.CommitChanges(ctx, "main", ref.Commit,
 `Repo.MaxObject` bounds every object a read fetches, for hosts that read repositories they
 do not trust.
 
+## Local S3 gateway
+
+[`pail s3`](cmd/pail-s3/README.md) lets a path-style S3 client read one branch or commit
+without a checkout. Run `go install ./cmd/pail-s3` here to install the optional command.
+Writes are off by default; with `-write`, each PUT or DELETE commits to the chosen branch.
+
 ## How it is checked
 
 - **Store contract.** `store/store_refinement_test.go` runs every backend through the
