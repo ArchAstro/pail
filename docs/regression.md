@@ -2,6 +2,8 @@
 
 `pail-bench` measures repository scenarios against Git. These checks answer a different question: can two released **executables** share one repository, and how expensive is the same work in each? The original CLI is Rust. The standalone Go gateway is only a reference for `pail s3`, which the original CLI did not have.
 
+See the [measured baseline](regression-results.md) for the first paired S3 run, the 3,300,201-reference fixture and the longer local memory test. CI rebuilds both revisions on the same runner rather than using absolute times from a different host.
+
 ## Automatic check
 
 The Linux test job builds the pull request base (or previous push) and candidate in separate target directories, on the same runner with the same compiler. No cloud account, network store or Go installation is needed for the comparison. The `binary-comparison` artifact holds per-operation samples and both executable hashes. A failed step blocks a green CI job; whether a green job is required to merge is a repository setting.
