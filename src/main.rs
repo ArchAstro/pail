@@ -1193,7 +1193,15 @@ async fn run(cli: Cli) -> Result<()> {
                     .into());
                 }
             }
-            let commit = publish_put(&ctx, &branch, base, &inputs, deletes, &message).await?;
+            let writing = repo.writing().await?;
+            let mut delta = Delta::new();
+            for e in repo.write_files(&inputs, &Default::default()).await? {
+                delta.insert(e.path.clone(), Some(e));
+            }
+            for path in deletes {
+                delta.insert(path, None);
+            }
+            let commit = publish_put(&ctx, &branch, base, delta, &message, writing).await?;
             println!(
                 "[{branch} {}] {}",
                 commit.short(),
@@ -2657,20 +2665,12 @@ async fn publish_put(
     ctx: &Ctx,
     branch: &str,
     base: Option<Hash>,
-    inputs: &[pail::repo::FileInput],
-    deletes: Vec<String>,
+    delta: Delta,
     message: &str,
+    writing: pail::lease::Writing,
 ) -> Result<Hash> {
     let author = ctx.config.identity("author")?;
     let committer = ctx.config.identity("committer")?;
-    let writing = ctx.repo.writing().await?;
-    let mut delta = Delta::new();
-    for e in ctx.repo.write_files(inputs, &Default::default()).await? {
-        delta.insert(e.path.clone(), Some(e));
-    }
-    for d in deletes {
-        delta.insert(d, None);
-    }
     let date = now_date();
     let out = ctx
         .repo

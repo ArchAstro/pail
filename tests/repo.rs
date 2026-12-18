@@ -192,6 +192,46 @@ async fn files_roundtrip_all_storage_classes() {
 }
 
 #[tokio::test]
+async fn streamed_writes_match_buffered_files_and_propagate_late_errors() {
+    use futures::{TryStreamExt, stream};
+    let (_dir, repo) = temp_repo();
+    let mut data = vec![0; 10 << 20];
+    StdRng::seed_from_u64(11).fill(&mut data[..]);
+    let data = Bytes::from(data);
+    for size in [0, 64, 65, CHUNK_THRESHOLD - 1, CHUNK_THRESHOLD, data.len()] {
+        let input = FileInput {
+            path: "file".into(),
+            kind: Kind::Exec,
+            data: data.slice(..size),
+        };
+        let (expected, _) = repo.prepare_files(std::slice::from_ref(&input), &HashMap::new());
+        let frames = input
+            .data
+            .chunks(8317)
+            .map(|part| Ok::<_, std::io::Error>(part));
+        let actual = repo
+            .write_stream(
+                input.path.clone(),
+                input.kind,
+                stream::iter(frames).into_async_read(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(actual, expected[0]);
+        assert_eq!(repo.read_files(&[actual]).await.unwrap()[0], input.data);
+    }
+    let frames = stream::iter([
+        Ok(data),
+        Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+    ]);
+    assert!(
+        repo.write_stream("broken".into(), Kind::File, frames.into_async_read())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn ranges_fetch_only_overlapping_chunks_and_check_their_hashes() {
     use futures::TryStreamExt;
     let (_dir, repo) = temp_repo();
