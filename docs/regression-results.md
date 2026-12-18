@@ -1,5 +1,41 @@
 # Pail reference results: 18 December 2026
 
+## Follow-up: reducing write latency
+
+The [first comparison](#first-comparison) found slower PUTs in the native gateway. The follow-up reran **all three implementations on the same machine**: Go `78f00e4`, previous native `6b85f64` and revised native `cf5c4f7`. Use the concurrent controls below for the comparison, not the older absolute times. The preceding 3.3 million reference study was not repeated for this revision.
+
+| Four-client workload | Go | Previous Rust | Revised Rust |
+|---|---:|---:|---:|
+| PUT p95, ms | 546.57 | 715.49 | **486.88** |
+| Full GET p95, ms | 145.84 | **108.06** | 117.90 |
+| Range GET p95, ms | 324.17 | 123.94 | **105.03** |
+| Whole cycle p95, ms | 945.54 | 887.65 | **670.21** |
+| Verified cycles/s | 5.06 | 5.58 | **6.86** |
+| Server CPU ms/cycle | 92.29 | 25.68 | 12.39 |
+| Peak resident MiB | 76.21 | 45.78 | 42.61 |
+
+Each long-lived process served 1,600 timed cycles in ten windows after warm-up. Order rotated across windows; only one implementation was timed at a time. Each of four clients wrote 32 KiB to its own key on one branch, read that file and read 4 KiB of a shared 6 MiB file. All 4,800 cycles verified both reads. Fresh CLI processes also verified each final file. Linux x86-64, 12 vCPUs, 22 GiB allocated, Rust 1.100.1 locked release, Go 1.26.12, encrypted versioned S3. Guest CPU steal ranged from 0.2% to 10.5%. These are sample percentiles, not performance guarantees.
+
+Revised PUT p95 fell 32% vs previous Rust and 11% vs Go. It beat the previous Rust build in 10/10 windows and Go in 9/10. **Full GET p95 increased 9% vs previous Rust.** The 550 ms aggregate write target did not hold in every window.
+
+| PUT p95, ms | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Go | 509 | 533 | 514 | 582 | 517 | 552 | 558 | 506 | 667 | 494 |
+| Previous Rust | 606 | 696 | 695 | 752 | 655 | 730 | 680 | 741 | 714 | 743 |
+| Revised Rust | 458 | 488 | 462 | 449 | 449 | 461 | 461 | 490 | 472 | 567 |
+
+### What changed and why
+
+- A separate `PAIL_TRACE_STORE=1` run showed three reads of the branch per uncontended PUT. The post-upload permission check discarded a snapshot that took a mean 31.8 ms just to fetch the branch across 15 warm writes. Check permission again, but keep the original base. The commit path still reads the current branch and verifies conflicts.
+- Previously, a small pack uploaded by itself (41.9 ms mean). Now it uploads with the manifest and commit, using `commit_opts`. Large chunks still stream under the write lease. These means are not additive explanations of a p95 difference.
+- Reusing `KnownHead` reduced isolated reads but was inconsistent under contention: one four-window comparison showed PUT p95 increasing from 763 to 843 ms. The final gateway does not use this shortcut.
+- Serialize publication in one gateway, not body transfer or read requests. Across eleven four-writer bursts, the previous gateway made 94 conditional branch update attempts for 44 changes. The revised one made 44, with two policy lookups per write in both runs. Logical store calls fell from 825 to 471 in these bursts; these are **not** wire-level request counts for the longer run. Other processes can still race, so conditional publication remains essential. A slow publication can delay the next writer.
+- In a diagnostic local run, 2,000 changes left 2,001 pages, 1,991 commits and 2,001 head hints in memory. The server now drops a map once it reaches 256 entries at a safe maintenance point, never during publication. This is not a byte limit. In a separate local run of 10,000 cycles the revised server ended at 33.45 MiB (29.73 after 500; 32.89 after 5,000). The earlier 67.9 MiB result below was on a different run. Neither proves a permanent memory ceiling.
+
+The signed contract now pauses an upload until a chunk is stored, then exercises a conflicting write and a permission withdrawal. Both prevented publication. New stage-specific regression checks caught the original PUT slowdown when replayed on the saved samples, even though total cycle latency improved. [Commands and limits](regression.md).
+
+## First comparison
+
 **The native gateway used less CPU and peak memory and read ranges faster. Writes were slower.** For the original CLI the six paired trials detected no change above the stated CI thresholds. The CLI is not measurably faster across all workloads. In particular, listing a large repository remains slow.
 
 The existing CLI is already Rust. I built upstream `6de012b` and candidate `6b85f64` from source with Rust 1.100.1 and the same release profile, using each revision's lockfile. For the new endpoint I compared the standalone Go implementation at `78f00e4` (Go 1.26.12) to that same candidate. The subsequent benchmark commits did not change the executable.
